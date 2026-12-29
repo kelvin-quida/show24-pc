@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -55,6 +56,16 @@ public:
     /// At the display pass: closes the frame's last segment, reads an old frame's results.
     void BeginFrame();
 
+    /// Returns a JSON snapshot of cumulative GPU pass timings across the session.
+    std::string ExportJson() const;
+
+    [[nodiscard]] double TotalActiveMs() const noexcept {
+        return double(total_active_ns.load(std::memory_order_relaxed)) / 1e6;
+    }
+    [[nodiscard]] double TotalIdleMs() const noexcept {
+        return double(total_idle_ns.load(std::memory_order_relaxed)) / 1e6;
+    }
+
 private:
     GpuProfiler(const Instance& instance, Scheduler& scheduler);
     void WriteTimestamp(u64 key);
@@ -79,7 +90,12 @@ private:
         u64 segments = 0;
     };
     std::unordered_map<u64, Total> totals;
+    std::unordered_map<u64, Total> cumulative_totals;
     u64 frames = 0;
+    u64 cumulative_frames = 0;
+    std::atomic<u64> total_active_ns{0};
+    std::atomic<u64> total_idle_ns{0};
+    u64 idle_key = 0;
     u64 current = 0;
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 };

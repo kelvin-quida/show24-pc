@@ -13,8 +13,10 @@
 #include <dlfcn.h>
 #endif
 #include <functional>
+#include <x86intrin.h>
 
 #include "bbport_copy.h"
+#include "bbport_prof_export.h"
 #include "video_core/renderer_vulkan/vk_fault_service.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/landing_gate.h"
@@ -24,6 +26,7 @@
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "bbport_prof_export.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "bbport_threads.h"
 
@@ -286,6 +289,7 @@ void Scheduler::WaitDeferredSignals() {
     }
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
     KickRecording(true);
+    u32 spins = 0;
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
         if (VideoCore::LandingGate::Stopped()) {
             break; // shutdown: the labels waiting on the landing thread were dropped
@@ -294,7 +298,11 @@ void Scheduler::WaitDeferredSignals() {
         FaultService::Poll(true);
         // Helps the copy threads the signals wait for.
         BbCopy::WaitAsync();
-        std::this_thread::yield();
+        if (spins++ < 128) {
+            __builtin_ia32_pause();
+        } else {
+            std::this_thread::yield();
+        }
     }
 }
 
@@ -303,9 +311,14 @@ void Scheduler::WaitHostCopies() {
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
+        u32 spins = 0;
         while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
             FaultService::Poll(true);
-            std::this_thread::yield();
+            if (spins++ < 128) {
+                __builtin_ia32_pause();
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
@@ -439,7 +452,16 @@ void Scheduler::Wait(u64 tick) {
         Flush(info);
     }
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
+    const auto wt0 = BbProf::Enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     work_semaphore.Wait(tick);
+    if (BbProf::Enabled()) {
+        auto& pc = BbProf::GetCounters();
+        pc.vk_timeline_waits.fetch_add(1, std::memory_order_relaxed);
+        pc.vk_timeline_wait_ns.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - wt0).count()),
+            std::memory_order_relaxed);
+    }
 }
 
 void Scheduler::PopPendingOperations() {
@@ -488,7 +510,8 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
-    std::scoped_lock lk{submit_mutex};
+    static BbProf::LockStat* s_submit_lock = BbProf::RegisterLock("Scheduler::submit_mutex");
+    BbProf::ScopedLock<std::mutex> lk{submit_mutex, s_submit_lock};
     // bbport: BB_SUBMIT_THREADS=1 names each thread that submits through this scheduler (once).
     static const bool submit_threads = std::getenv("BB_SUBMIT_THREADS") != nullptr;
 #ifdef _WIN32
@@ -590,6 +613,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         }
     }
     ImGui::Core::TextureManager::Submit();
+    if (BbProf::Enabled()) {
+        BbProf::GetCounters().vk_queue_submits.fetch_add(1, std::memory_order_relaxed);
+    }
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
     if (submit_result == vk::Result::eErrorDeviceLost) {
         std::printf("Device lost during submit\n");

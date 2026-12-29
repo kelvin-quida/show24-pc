@@ -1,6 +1,7 @@
 #include "bbport_write_log.h"
 // bbport: glue between the C loader and the vendored shadPS4 video core.
 #include "bbport_overlay.h"
+#include "bbport_prof_export.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
 #ifndef _WIN32
@@ -115,6 +116,8 @@ public:
     }
 };
 
+static std::atomic<u64> g_gpu_map_gen{0};
+
 void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
     rasterizer = rasterizer_;
     // Existing guest mappings are replayed by the runtime when hooks are installed.
@@ -123,24 +126,88 @@ void MemoryManager::SetRasterizer(Vulkan::Rasterizer* rasterizer_) {
             auto* r = Memory::Instance()->GetRasterizer();
             r->RegisterMemory(address, size);
             r->MapMemory(address, size);
+            g_gpu_map_gen.fetch_add(1, std::memory_order_release);
         },
-        [](uintptr_t address, uint64_t size) { Memory::Instance()->GetRasterizer()->UnmapMemory(address, size); },
+        [](uintptr_t address, uint64_t size) {
+            Memory::Instance()->GetRasterizer()->UnmapMemory(address, size);
+            g_gpu_map_gen.fetch_add(1, std::memory_order_release);
+        },
         [](uintptr_t address, uint64_t size) {
             Memory::Instance()->GetRasterizer()->InvalidateMemory(address, size);
         });
+    g_gpu_map_gen.fetch_add(1, std::memory_order_release);
 }
 void MemoryManager::InvalidateMemory(VAddr address, u64 size) {
     if (rasterizer) rasterizer->InvalidateMemory(address, size);
 }
+namespace {
+struct BbTlsClampEntry {
+    u64 gen = 0;
+    VAddr start = 0;
+    VAddr end = 0;
+};
+struct BbTlsRegionEntry {
+    u64 gen = 0;
+    VAddr start = 0;
+    VAddr end = 0;
+    int mapped = 0;
+};
+thread_local BbTlsClampEntry tl_clamp[8]{};
+thread_local u32 tl_clamp_next = 0;
+thread_local BbTlsRegionEntry tl_region[8]{};
+thread_local u32 tl_region_next = 0;
+} // namespace
 u64 MemoryManager::ClampRangeSize(VAddr virtual_addr, u64 size) {
+    if (size == 0) {
+        return 0;
+    }
+    const u64 gen = g_gpu_map_gen.load(std::memory_order_acquire);
+    if (gen != 0) {
+        for (const auto& e : tl_clamp) {
+            if (e.gen == gen && virtual_addr >= e.start && virtual_addr < e.end) {
+                const u64 avail = e.end - virtual_addr;
+                return avail < size ? avail : size;
+            }
+        }
+        uintptr_t rstart = 0, rend = 0;
+        int mapped = 0;
+        if (runtime_memory_region(virtual_addr, &rstart, &rend, &mapped) && mapped) {
+            const u64 total_avail = runtime_memory_clamp(rstart, UINT64_MAX);
+            if (total_avail > 0 && virtual_addr >= rstart &&
+                virtual_addr < rstart + total_avail) {
+                auto& dst = tl_clamp[tl_clamp_next++ & 7u];
+                dst = {gen, static_cast<VAddr>(rstart), static_cast<VAddr>(rstart + total_avail)};
+                const u64 avail = (rstart + total_avail) - virtual_addr;
+                return avail < size ? avail : size;
+            }
+        }
+    }
     return runtime_memory_clamp(virtual_addr, size);
 }
 static void CopySparseSerial(VAddr source, u8* dest, u64 size) {
+    const u64 gen = g_gpu_map_gen.load(std::memory_order_acquire);
     while (size) {
         uintptr_t start = 0, end = 0;
         int mapped = 0;
-        if (!runtime_memory_region(source, &start, &end, &mapped)) {
-            end = source + size;
+        bool hit = false;
+        if (gen != 0) {
+            for (const auto& e : tl_region) {
+                if (e.gen == gen && source >= e.start && source < e.end) {
+                    end = e.end;
+                    mapped = e.mapped;
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (!hit) {
+            if (!runtime_memory_region(source, &start, &end, &mapped)) {
+                end = source + size;
+                mapped = 0;
+            } else if (gen != 0 && end > start) {
+                auto& dst = tl_region[tl_region_next++ & 7u];
+                dst = {gen, static_cast<VAddr>(start), static_cast<VAddr>(end), mapped};
+            }
         }
         const u64 n = std::min<u64>(size, end - source);
         if (mapped) std::memcpy(dest, reinterpret_cast<const void*>(source), n);
@@ -220,19 +287,50 @@ u32 BbDisplayRefreshHz() {
 }
 
 #ifdef BB_PGO_GENERATE
+#if defined(__clang__)
+#include "bb_pgo_dir.h"
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char* name);
+
+static std::mutex g_pgo_write_mutex;
+static std::string g_pgo_file_pattern;
+
+static void ConfigureLlvmProfileFile() {
+    if (!std::getenv("LLVM_PROFILE_FILE")) {
+        g_pgo_file_pattern = std::string(BB_PGO_DIR_PATH) + "/bbgpu_%p_%m.profraw";
+        __llvm_profile_set_filename(g_pgo_file_pattern.c_str());
+    }
+}
+
+static void FlushPgoProfile(const char* reason) {
+    std::scoped_lock lock{g_pgo_write_mutex};
+    // Keep cumulative counters in memory: LLVM overwrites the .profraw file rather than merging.
+    const int rc = __llvm_profile_write_file();
+    std::printf("PGO: profile written (%s, rc=%d)\n", reason, rc);
+    std::fflush(stdout);
+}
+#else
 extern "C" void __gcov_dump(void);
 extern "C" void __gcov_reset(void);
+
+static void ConfigureLlvmProfileFile() {}
+
+static void FlushPgoProfile(const char* reason) {
+    __gcov_dump();
+    __gcov_reset();
+    std::printf("PGO: profile written (%s)\n", reason);
+    std::fflush(stdout);
+}
+#endif
 // Instrumented build (BB_PGO=generate): the game often ends through _exit (watchdog, guest
-// exit), which skips the profile write at exit. Write every 30 s and reset: the files sum the
-// intervals.
+// exit), which skips the profile write at exit. Flush periodically every 30 s and on window close.
 static void StartProfileWriter() {
+    ConfigureLlvmProfileFile();
     std::thread([] {
         Common::SetCurrentThreadName("bb:pgo");
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(30));
-            __gcov_dump();
-            __gcov_reset();
-            std::printf("PGO: profile written\n");
+            FlushPgoProfile("periodic");
         }
     }).detach();
 }
@@ -282,6 +380,9 @@ BBGPU_API int bbgpu_init(const BbGpuConfig* config) {
         std::printf("Window closed (close button, Alt+F4 or system quit request)\n");
         std::fflush(stdout);
         Vulkan::FlushPipelineCacheForExit();
+#ifdef BB_PGO_GENERATE
+        FlushPgoProfile("window_close");
+#endif
 #ifdef BBGPU_BUILD_DLL
         BbGpuBridgeInternal::InvokeWindowClose();
 #else
@@ -353,8 +454,9 @@ BBGPU_API int bbgpu_handle_fault(void* ucontext, void* address) {
     static std::atomic<s64> longest{0};
     static std::atomic<s64> window{start.time_since_epoch().count()};
     if (handled) {
-        buckets[us < 10 ? 0 : us < 100 ? 1 : us < 1000 ? 2 : us < 5000 ? 3 : us < 20000 ? 4 : 5]
-            .fetch_add(1, std::memory_order_relaxed);
+        const u32 b = us < 10 ? 0 : us < 100 ? 1 : us < 1000 ? 2 : us < 5000 ? 3 : us < 20000 ? 4 : 5;
+        buckets[b].fetch_add(1, std::memory_order_relaxed);
+        BbProf::RecordFaultBucket(b, static_cast<uint64_t>(us > 0 ? us : 0));
         static std::atomic<u32> slow_reports{0};
         if (us >= 1000 && slow_reports.fetch_add(1, std::memory_order_relaxed) < 300) {
             std::printf("Slow fault: %lld us at %p\n", static_cast<long long>(us), address);

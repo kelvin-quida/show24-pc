@@ -22,6 +22,7 @@
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/time.h"
 #include <array>
+#include "bbport_prof_export.h"
 #include "core/libraries/videoout/driver.h"
 #include "core/libraries/videoout/videoout_error.h"
 #include "imgui/renderer/imgui_core.h"
@@ -80,7 +81,8 @@ void VideoOutDriver::RunPresenter(std::function<void()> work, bool if_idle) {
         return;
     }
     {
-        std::scoped_lock lock{swap_mutex};
+        static BbProf::LockStat* s_swap_lock = BbProf::RegisterLock("VideoOut::swap_mutex");
+        BbProf::ScopedLock<std::mutex> lock{swap_mutex, s_swap_lock};
         if (if_idle && (swap_busy || !swap_queue.empty())) {
             return; // a redraw of the last frame is pointless while frames are queued
         }
@@ -304,7 +306,7 @@ void VideoOutDriver::Flip(const Request& req) {
 
     // bbport: BB_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
     static const bool frame_stats = EmulatorSettingsImpl::Flag("BB_FRAME_STATS", false);
-    if (frame_stats) {
+    if (frame_stats || BbProf::Enabled()) {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point window_start = Clock::now(), last = window_start;
         static u32 frames;
@@ -312,9 +314,12 @@ void VideoOutDriver::Flip(const Request& req) {
         const auto now = Clock::now();
         const double frame_ms = std::chrono::duration<double, std::milli>(now - last).count();
         worst_ms = std::max(worst_ms, frame_ms);
-        static std::vector<double> intervals;
-        intervals.push_back(frame_ms);
+        BbProf::RecordFrameInterval(frame_ms);
+        BbProf::MaybePeriodicFlush();
         last = now;
+        if (frame_stats) {
+            static std::vector<double> intervals;
+            intervals.push_back(frame_ms);
         // Stall diagnostics: what happened during a long frame.
         static u64 last_gpu_ns, last_images, last_image_bytes, last_buffer_bytes;
         static u64 last_t[6], last_minflt, last_sigf, last_pc, last_pp, last_rc, last_rp;
@@ -351,11 +356,15 @@ void VideoOutDriver::Flip(const Request& req) {
                   user_us = BbStats::gpu_user_us.load(), invol = BbStats::gpu_invol_switches.load(),
                   vol = BbStats::gpu_vol_switches.load();
         u64 gpu_ns = 0;
+#ifdef _WIN32
+        gpu_ns = (user_us + sys_us) * 1000ull;
+#else
         if (const int clock = BbStats::gpu_thread_clock.load(); clock != -1) {
             timespec ts{};
             clock_gettime(static_cast<clockid_t>(clock), &ts);
             gpu_ns = u64(ts.tv_sec) * 1000000000ull + u64(ts.tv_nsec);
         }
+#endif
         const u64 images = BbStats::images_registered.load();
         const u64 image_bytes = BbStats::image_upload_bytes.load();
         const u64 buffer_bytes = BbStats::buffer_upload_bytes.load();
@@ -498,6 +507,7 @@ void VideoOutDriver::Flip(const Request& req) {
             window_start = now;
             frames = 0;
             worst_ms = 0;
+        }
         }
     }
 

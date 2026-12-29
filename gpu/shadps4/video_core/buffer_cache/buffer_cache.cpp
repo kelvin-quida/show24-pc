@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <magic_enum/magic_enum.hpp>
 #include "bbport_copy.h"
+#include "bbport_prof_export.h"
 #include "bbport_toggles.h"
 #include "common/thread.h"
 #include "video_core/landing_gate.h"
@@ -1100,6 +1101,11 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     });
     if (total_size_bytes == 0) {
         return;
+    }
+    if (BbProf::Enabled()) {
+        auto& pc = BbProf::GetCounters();
+        pc.download_buffer_count.fetch_add(1, std::memory_order_relaxed);
+        pc.download_buffer_bytes.fetch_add(total_size_bytes, std::memory_order_relaxed);
     }
     const auto download = staging_pool.Request(total_size_bytes, VideoCore::MemoryType::HostCached);
     for (auto& copy : copies) {

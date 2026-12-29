@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_set>
 
+#include "bbport_prof_export.h"
 #include "bbport_threads.h"
 #include "common/hash.h"
 #include "core/show23_gfx.h"
@@ -728,9 +729,11 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         std::shared_lock lock{pipelines_mutex};
         const auto it = graphics_pipelines.find(sel.graphics_key);
         if (it != graphics_pipelines.end()) {
+            BbProf::RecordPipelineCacheLookup(false, true);
             return it->second.get();
         }
     }
+    BbProf::RecordPipelineCacheLookup(false, false);
     // A draw-preparation worker may be building it right now: wait for that instead of
     // repeating the compile.
     const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(sel.graphics_key);
@@ -746,11 +749,17 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     }
     LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x}", pipeline_hash);
     CompileTimer timer{"gpipe", pipeline_hash, sel.graphics_key.motion_vectors};
+    const auto prof_gp_t0 = BbProf::Enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     GraphicsPipeline::SerializationSupport sdata{};
     auto pipeline = std::make_unique<GraphicsPipeline>(
         instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
         sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
+    if (BbProf::Enabled()) {
+        const auto gp_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - prof_gp_t0).count());
+        BbProf::RecordPipelineCreate(false, BbThreads::IsBackground(), gp_ns);
+    }
 
     RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
     num_new_pipelines.fetch_add(1, std::memory_order_relaxed);
@@ -786,9 +795,11 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool indirect) {
         std::shared_lock lock{pipelines_mutex};
         const auto it = compute_pipelines.find(compute_key);
         if (it != compute_pipelines.end()) {
+            BbProf::RecordPipelineCacheLookup(true, true);
             return it->second.get();
         }
     }
+    BbProf::RecordPipelineCacheLookup(true, false);
     // A draw-preparation worker may be building it right now: wait for that instead of
     // repeating the compile.
     const auto pipeline_hash = std::hash<ComputePipelineKey>{}(compute_key);
@@ -804,11 +815,17 @@ const ComputePipeline* PipelineCache::GetComputePipeline(bool indirect) {
     }
     LOG_INFO(Render_Vulkan, "Compiling compute pipeline {:#x}", pipeline_hash);
     CompileTimer timer{"cpipe", pipeline_hash, u32(liverpool->CurrentQueueId())};
+    const auto prof_cp_t0 = BbProf::Enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     ComputePipeline::SerializationSupport sdata{};
     auto pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                       *pipeline_cache, compute_key, *sel.infos[0],
                                                       sel.modules[0], sdata, false);
+    if (BbProf::Enabled()) {
+        const auto cp_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - prof_cp_t0).count());
+        BbProf::RecordPipelineCreate(true, BbThreads::IsBackground(), cp_ns);
+    }
     RegisterPipelineData(compute_key, sdata);
     num_new_pipelines.fetch_add(1, std::memory_order_relaxed);
     driver_cache_dirty.fetch_add(1, std::memory_order_relaxed);
@@ -1276,20 +1293,54 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
                                 ? 0x80000000u
                                 : 0u)};
 
+    const bool prof_on = BbProf::Enabled();
+    const auto prof_t0 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto ir_program =
         Shader::TranslateProgram(code, translate_pools, info, runtime_info, profile);
+    const auto prof_t1 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    const auto prof_t2 = prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
 
     auto patch = GetShaderPatch(info.pgm_hash, info.hw_stage, perm_idx, "spv");
     const bool is_patched = patch && EmulatorSettings.IsPatchShaders();
+    const u32 spv_words = static_cast<u32>(is_patched ? patch->size() : spv.size());
     if (is_patched) {
         LOG_INFO(Loader, "Loaded patch for {} shader {:#x}", info.hw_stage, info.pgm_hash);
         module = CompileSPV(*patch, instance.GetDevice());
     } else {
         module = CompileSPV(spv, instance.GetDevice());
+    }
+    if (prof_on) {
+        const auto prof_t3 = std::chrono::steady_clock::now();
+        auto to_ns = [](auto a, auto b) -> uint64_t {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+        };
+        const auto& tr = BbProf::ThreadLastTranslate();
+        BbProf::ShaderProfRecord rec{};
+        rec.pgm_hash = info.pgm_hash;
+        rec.hw_stage = static_cast<uint32_t>(info.hw_stage);
+        rec.sw_stage = static_cast<uint32_t>(info.sw_stage);
+        rec.perm_idx = static_cast<uint32_t>(perm_idx);
+        rec.gcn_insns = tr.gcn_insns;
+        rec.gcn_bbs = tr.gcn_bbs;
+        rec.ir_bbs_pre = tr.ir_bbs_pre;
+        rec.ir_bbs_post = tr.ir_bbs_post;
+        rec.ir_insns = tr.ir_insns;
+        rec.spirv_words = spv_words;
+        rec.num_buffers = static_cast<uint32_t>(info.buffers.size());
+        rec.num_images = static_cast<uint32_t>(info.images.size());
+        rec.num_samplers = static_cast<uint32_t>(info.samplers.size());
+        rec.uses_shared_mem = (info.shared_memory_scratch_size > 0u || static_cast<u32>(info.shared_types) != 0u) ? 1 : 0;
+        rec.uses_derivatives = info.has_image_gather ? 1 : 0;
+        rec.uses_discard = info.has_discard ? 1 : 0;
+        rec.on_worker = (&translate_pools != &pools) ? 1 : 0;
+        rec.translate_ns = to_ns(prof_t0, prof_t1);
+        rec.spirv_ns = to_ns(prof_t1, prof_t2);
+        rec.vk_module_ns = to_ns(prof_t2, prof_t3);
+        BbProf::RecordShader(rec, tr);
     }
 
     // bbport: the autofocus fix is translated each run (BB_FOCUS_FIX=0 turns it off).
@@ -1452,6 +1503,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 
     Program* program = FindProgram(params.hash);
     if (!program) {
+        BbProf::RecordShaderCacheLookup(false);
         AcquireClaim(params.hash);
         program = FindProgram(params.hash);
         if (!program) {
@@ -1462,6 +1514,8 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                    created.perm_hash);
         }
         ReleaseClaim(params.hash);
+    } else {
+        BbProf::RecordShaderCacheLookup(true);
     }
 
     if (!program->info_template) {

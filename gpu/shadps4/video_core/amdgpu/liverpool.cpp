@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstring>
 #include <pthread.h>
+#include <xxhash.h>
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
 #include <time.h>
 #include "bbport_copy.h"
+#include "bbport_prof_export.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
@@ -389,6 +392,29 @@ static void Signalled(u64 b) {
 }
 } // namespace EopStats
 
+bool IsPm4ComputeOrCacheFlush(EventType ev) noexcept {
+    switch (ev) {
+    case EventType::CsPartialFlush:
+    case EventType::CacheFlush:
+    case EventType::CacheFlushTs:
+    case EventType::CacheFlushAndInvEvent:
+    case EventType::CacheFlushAndInvTsEvent:
+    case EventType::BottomOfPipeTs:
+    case EventType::PsPartialFlush:
+    case EventType::VsPartialFlush:
+    case EventType::VgtFlush:
+    case EventType::VgtStreamoutSync:
+    case EventType::SoVgtStreamoutFlush:
+    case EventType::DbCacheFlushAndInv:
+    case EventType::FlushAndInvDbDataTs:
+    case EventType::FlushAndInvDbMeta:
+    case EventType::FlushAndInvCbDataTs:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void SignalEop(const PM4CmdEventWriteEop& eop) {
     eop.SignalFence(
         [](void* address, u64 data, u32 num_bytes) {
@@ -468,27 +494,52 @@ void RunDmaData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto* dma_data = reinterpret_cast<const PM4DmaData*>(data);
     ASSERT(dma_data->command.das == 0);
     if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
+        if (BbProf::Enabled()) {
+            auto& pc = BbProf::GetCounters();
+            pc.dma_gds_count.fetch_add(1, std::memory_order_relaxed);
+            pc.dma_gds_bytes.fetch_add(dma_data->NumBytes(), std::memory_order_relaxed);
+        }
         rasterizer.FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
                                dma_data->data, true);
     } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
                 dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                dma_data->dst_sel == DmaDataDst::Gds) {
+        if (BbProf::Enabled()) {
+            auto& pc = BbProf::GetCounters();
+            pc.dma_gds_count.fetch_add(1, std::memory_order_relaxed);
+            pc.dma_gds_bytes.fetch_add(dma_data->NumBytes(), std::memory_order_relaxed);
+        }
         rasterizer.CopyBuffer(dma_data->dst_addr_lo, dma_data->SrcAddress<VAddr>(),
                                dma_data->NumBytes(), true, false);
     } else if (dma_data->src_sel == DmaDataSrc::Data &&
                (dma_data->dst_sel == DmaDataDst::Memory ||
                 dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        if (BbProf::Enabled()) {
+            auto& pc = BbProf::GetCounters();
+            pc.dma_fill_count.fetch_add(1, std::memory_order_relaxed);
+            pc.dma_fill_bytes.fetch_add(dma_data->NumBytes(), std::memory_order_relaxed);
+        }
         rasterizer.FillBuffer(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(),
                                dma_data->data, false);
     } else if (dma_data->src_sel == DmaDataSrc::Gds &&
                (dma_data->dst_sel == DmaDataDst::Memory ||
                 dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        if (BbProf::Enabled()) {
+            auto& pc = BbProf::GetCounters();
+            pc.dma_gds_count.fetch_add(1, std::memory_order_relaxed);
+            pc.dma_gds_bytes.fetch_add(dma_data->NumBytes(), std::memory_order_relaxed);
+        }
         rasterizer.CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->src_addr_lo,
                                dma_data->NumBytes(), false, true);
     } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
                 dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                (dma_data->dst_sel == DmaDataDst::Memory ||
                 dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        if (BbProf::Enabled()) {
+            auto& pc = BbProf::GetCounters();
+            pc.dma_copy_count.fetch_add(1, std::memory_order_relaxed);
+            pc.dma_copy_bytes.fetch_add(dma_data->NumBytes(), std::memory_order_relaxed);
+        }
         rasterizer.CopyBuffer(dma_data->DstAddress<VAddr>(),
                                dma_data->SrcAddress<VAddr>(), dma_data->NumBytes(),
                                false, false);
@@ -536,26 +587,35 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.CheckConstants();
     BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
                      (header->type3.count.Value() - 2) * sizeof(u32), BbWriteLog::WriteData);
+    if (BbProf::Enabled()) {
+        auto& pc = BbProf::GetCounters();
+        pc.write_data_count.fetch_add(1, std::memory_order_relaxed);
+        pc.write_data_bytes.fetch_add((header->type3.count.Value() - 2) * sizeof(u32),
+                                      std::memory_order_relaxed);
+    }
     std::memcpy(write_data->Address<u64*>(), write_data->data,
                 (header->type3.count.Value() - 2) * sizeof(u32));
 }
 
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
-    // Raycaster copies deferred before this packet land before its label shows (landing_gate.h).
-    const u64 landing_seq = VideoCore::LandingGate::Pending();
-    // Copies deferred to the recording thread precede writes the guest sees.
-    const bool chained = VideoCore::LandingGate::Active() &&
-                         event_eos.command != PM4CmdEventWriteEos::Command::GdsStore &&
-                         Vulkan::DrawPipe::OnStageB() &&
-                         !BbToggle::Disabled(BbToggle::RecorderFences);
-    rasterizer.WaitHostCopies();
-    if (!chained) {
-        rasterizer.WaitDeferredSignals();
+    if (BbProf::Enabled()) {
+        BbProf::GetCounters().eos_count.fetch_add(1, std::memory_order_relaxed);
     }
+    static const bool defer_eos_fences = [] {
+        const char* env = std::getenv("BB_DEFER_EOS_FENCES");
+        return !(env && env[0] == '0');
+    }();
     rasterizer.ProcessDownloadImages();
     rasterizer.GetBufferCache().CheckStableBindings();
     rasterizer.CheckConstants();
+    // Raycaster copies deferred before this packet land before its label shows (landing_gate.h).
+    const u64 landing_seq = VideoCore::LandingGate::Pending();
+    // Copies deferred to the recording thread precede writes the guest sees.
+    const bool defer = event_eos.command != PM4CmdEventWriteEos::Command::GdsStore &&
+                       Vulkan::DrawPipe::OnStageB() &&
+                       !BbToggle::Disabled(BbToggle::RecorderFences) &&
+                       (defer_eos_fences || VideoCore::LandingGate::Active());
     const auto write = [](void* address, u64 value, u32 num_bytes) {
         auto* memory = Core::Memory::Instance();
         BbWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, BbWriteLog::Fence);
@@ -563,13 +623,15 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
             memcpy(address, &value, num_bytes);
         }
     };
-    if (chained) {
+    if (defer) {
         // The label is written once the copies have landed, in order with the other deferred
         // fences (later guest-visible writes wait for it): this thread does not block.
         rasterizer.SignalAfterHostCopies([event_eos, write] { event_eos.SignalFence(write); },
                                          landing_seq);
         return;
     }
+    rasterizer.WaitHostCopies();
+    rasterizer.WaitDeferredSignals();
     VideoCore::LandingGate::Wait(landing_seq);
     event_eos.SignalFence(write);
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
@@ -702,7 +764,17 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 // workers both go through this function, and both fold every register-writing packet into a
 // running checksum: equal checksums at a draw mean equal register files.
 u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
-    for (u32 i = 0; i < count; ++i) {
+    if (count >= 16) {
+        return XXH3_64bits_withSeed(words, static_cast<size_t>(count) * sizeof(u32), checksum);
+    }
+    u32 i = 0;
+    for (; i + 2 <= count; i += 2) {
+        u64 pair;
+        std::memcpy(&pair, words + i, sizeof(pair));
+        checksum = (checksum ^ pair) * 0x9E3779B97F4A7C15ull;
+        checksum ^= checksum >> 29;
+    }
+    if (i < count) {
         checksum = (checksum ^ words[i]) * 0x9E3779B97F4A7C15ull;
         checksum ^= checksum >> 29;
     }
@@ -1364,6 +1436,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWrite: {
                 const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+                if (rasterizer && IsPm4ComputeOrCacheFlush(event->event_type.Value())) {
+                    rasterizer->NotePm4Sync();
+                    if (BbProf::Enabled()) {
+                        BbProf::GetCounters().pm4_cs_flush_count.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
                 LOG_DEBUG(Render, "Encountered EventWrite: event_type = {}, event_index = {}",
                           magic_enum::enum_name(event->event_type.Value()),
                           magic_enum::enum_name(event->event_index.Value()));
@@ -1384,15 +1463,21 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWriteEos: {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
-                if (rasterizer &&
-                    rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos))) {
-                    NotePendingFences(*event_eos);
+                if (rasterizer) {
+                    rasterizer->NotePm4Sync();
+                    if (rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos))) {
+                        NotePendingFences(*event_eos);
+                    }
                 }
                 break;
             }
             case PM4ItOpcode::EventWriteEop: {
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
+                if (BbProf::Enabled()) {
+                    BbProf::GetCounters().eop_count.fetch_add(1, std::memory_order_relaxed);
+                }
                 if (rasterizer) {
+                    rasterizer->NotePm4Sync();
                     if (EopStats::On()) {
                         EopStats::Decoded();
                     }
@@ -1407,8 +1492,12 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DmaData: {
                 const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
+                    if (BbProf::Enabled() && dma_data->dst_addr_lo == 0x3022C) {
+                        BbProf::GetCounters().dma_prefetch_count.fetch_add(1, std::memory_order_relaxed);
+                    }
                     break;
                 }
+                rasterizer->NotePm4Sync();
                 if (rasterizer->RunInOrder(&RunDmaData, dma_data, sizeof(PM4DmaData),
                                            BbToggle::PipelinedMemoryWrites) &&
                     (dma_data->dst_sel == DmaDataDst::Memory ||
@@ -1423,6 +1512,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 ASSERT(!write_data->wr_one_addr.Value());
                 if (rasterizer) {
+                    rasterizer->NotePm4Sync();
                     // In order with the draws (on the draw recording thread when in use).
                     BbWriteLog::NoteIntent(write_data->Address<u64>(), write_data->data,
                                            (count - 2) * sizeof(u32),
@@ -1440,6 +1530,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::CopyData: {
                 const auto* copy_data = reinterpret_cast<const PM4CmdCopyData*>(header);
+                if (BbProf::Enabled()) {
+                    BbProf::GetCounters().copy_data_count.fetch_add(1, std::memory_order_relaxed);
+                }
                 LOG_WARNING(Render,
                             "unhandled IT_COPY_DATA src_sel = {}, dst_sel = {}, "
                             "count_sel = {}, wr_confirm = {}, engine_sel = {}",
@@ -1449,6 +1542,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::MemSemaphore: {
+                if (rasterizer) {
+                    rasterizer->NotePm4Sync();
+                }
                 const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
                 if (mem_semaphore->IsSignaling()) {
                     mem_semaphore->Signal();
@@ -1462,6 +1558,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::AcquireMem: {
                 // const auto* acquire_mem = reinterpret_cast<PM4CmdAcquireMem*>(header);
+                if (rasterizer) {
+                    rasterizer->NotePm4Sync();
+                }
+                if (BbProf::Enabled()) {
+                    BbProf::GetCounters().pm4_acquire_mem_count.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
                 break;
             }
             case PM4ItOpcode::Rewind: {
@@ -1475,6 +1578,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
+                if (rasterizer) {
+                    rasterizer->NotePm4Sync();
+                }
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
@@ -1537,6 +1643,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::PfpSyncMe: {
+                if (rasterizer) {
+                    rasterizer->NotePm4Sync();
+                }
                 break;
             }
             case PM4ItOpcode::StrmoutBufferUpdate: {
@@ -1590,7 +1699,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
     if (seq != NoSeq && BbStats::enabled) {
         BbStats::submissions.fetch_add(1, std::memory_order_relaxed);
-#ifndef _WIN32 // bbport: per-thread rusage statistics are Linux-only
+#ifdef _WIN32
+        FILETIME ct{}, et{}, kt{}, ut{};
+        if (GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut)) {
+            const u64 u100 = (u64(ut.dwHighDateTime) << 32) | u64(ut.dwLowDateTime);
+            const u64 k100 = (u64(kt.dwHighDateTime) << 32) | u64(kt.dwLowDateTime);
+            BbStats::gpu_user_us.store(u100 / 10u, std::memory_order_relaxed);
+            BbStats::gpu_sys_us.store(k100 / 10u, std::memory_order_relaxed);
+        }
+#else // bbport: per-thread rusage statistics are Linux-only
         if (rusage usage{}; getrusage(RUSAGE_THREAD, &usage) == 0) {
             BbStats::gpu_user_us.store(u64(usage.ru_utime.tv_sec) * 1000000 + usage.ru_utime.tv_usec,
                                        std::memory_order_relaxed);
@@ -1732,6 +1849,13 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::AcquireMem: {
+            if (rasterizer) {
+                rasterizer->NotePm4Sync();
+            }
+            if (BbProf::Enabled()) {
+                BbProf::GetCounters().pm4_acquire_mem_count.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
             break;
         }
         case PM4ItOpcode::Rewind: {
@@ -1835,6 +1959,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::MemSemaphore: {
+            if (rasterizer) {
+                rasterizer->NotePm4Sync();
+            }
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
             if (mem_semaphore->IsSignaling()) {
                 mem_semaphore->Signal();
@@ -1847,6 +1974,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
+            if (rasterizer) {
+                rasterizer->NotePm4Sync();
+            }
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -1866,6 +1996,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
             if (rasterizer) {
+                rasterizer->NotePm4Sync();
                 rasterizer->ProcessDownloadImages();
             }
             release_mem->SignalFence(
@@ -1878,7 +2009,14 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::EventWrite: {
-            // const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+            const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+            if (rasterizer && IsPm4ComputeOrCacheFlush(event->event_type.Value())) {
+                rasterizer->NotePm4Sync();
+                if (BbProf::Enabled()) {
+                    BbProf::GetCounters().pm4_cs_flush_count.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+            }
             break;
         }
         default:

@@ -5,6 +5,7 @@
 #include <utility>
 #include <boost/container/small_vector.hpp>
 
+#include "bbport_prof_export.h"
 #include "common/assert.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_discard_frag.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
@@ -403,8 +404,13 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
+    const vk::PipelineCreateFlags pipe_flags =
+        (instance.IsPipelineExecutablePropertiesSupported() && BbProf::Enabled())
+            ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR
+            : vk::PipelineCreateFlags{};
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
+        .flags = pipe_flags,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -439,6 +445,15 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    if (pipe_flags & vk::PipelineCreateFlagBits::eCaptureStatisticsKHR) {
+        const u64 vs_h = stages[u32(Shader::SwStage::Vertex)]
+                             ? stages[u32(Shader::SwStage::Vertex)]->pgm_hash
+                             : 0;
+        const u64 ps_h = stages[u32(Shader::SwStage::Fragment)]
+                             ? stages[u32(Shader::SwStage::Fragment)]->pgm_hash
+                             : 0;
+        Pipeline::CollectPipelineExecutableHwStats(instance, *pipeline, false, vs_h, ps_h);
+    }
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;

@@ -14,12 +14,19 @@ struct FaultService {
     static inline std::atomic<u32> pending{0};
     static inline void (*serve)(void* context, bool run_here) = nullptr;
     static inline void* context = nullptr;
+    static inline void (*wake)(void* wake_ctx) = nullptr;
+    static inline void* wake_ctx = nullptr;
     /// `run_here`: the caller is at a point where the GPU command thread may run a fault itself
     /// when no draws are in flight (between packets); else faults only go to the draw recording
     /// thread (and the rest wait for the next ProcessCommands).
     static void Poll(bool run_here) {
         if (pending.load(std::memory_order_acquire) != 0 && serve) {
             serve(context, run_here);
+        }
+    }
+    static void Notify() {
+        if (wake) {
+            wake(wake_ctx);
         }
     }
 };

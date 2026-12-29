@@ -35,6 +35,28 @@ struct SharpFetch {
     template <u32 num_dwords = N>
         requires(num_dwords <= N)
     constexpr bool Fetch(const u32* flatbuf, T* out) const {
+        if (load_mask == static_cast<u8>((1u << num_dwords) - 1u)) {
+            const SharpLocation base = offsets[0];
+            bool unknown = false;
+            u32 diff = 0;
+            for (u32 i = 0; i < num_dwords; i++) {
+                unknown |= (offsets[i] == UNKNOWN_LOCATION);
+                diff |= static_cast<u32>(offsets[i] ^ static_cast<SharpLocation>(base + i));
+            }
+            if (unknown) {
+                return false;
+            }
+            if (diff == 0) {
+                std::memcpy(out, flatbuf + base, num_dwords * sizeof(u32));
+                return true;
+            }
+            std::array<u32, num_dwords> out_dw;
+            for (u32 i = 0; i < num_dwords; i++) {
+                out_dw[i] = flatbuf[offsets[i]];
+            }
+            std::memcpy(out, out_dw.data(), sizeof(out_dw));
+            return true;
+        }
         u8 mask = load_mask;
         for (u32 i = 0; i < num_dwords; i++) {
             if (offsets[i] == UNKNOWN_LOCATION) {

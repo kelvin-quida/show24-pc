@@ -3,6 +3,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "bbport_prof_export.h"
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -105,9 +106,14 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     pipeline_layout = std::move(layout);
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
 
+    const vk::PipelineCreateFlags cs_flags =
+        (Shader::IsCubeProbeReduction(info->pgm_hash) ? vk::PipelineCreateFlagBits::eDispatchBase
+                                                       : vk::PipelineCreateFlags{}) |
+        ((instance.IsPipelineExecutablePropertiesSupported() && BbProf::Enabled())
+             ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR
+             : vk::PipelineCreateFlags{});
     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
-        .flags = Shader::IsCubeProbeReduction(info->pgm_hash)
-                     ? vk::PipelineCreateFlagBits::eDispatchBase : vk::PipelineCreateFlags{},
+        .flags = cs_flags,
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
@@ -117,6 +123,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+    if (cs_flags & vk::PipelineCreateFlagBits::eCaptureStatisticsKHR) {
+        Pipeline::CollectPipelineExecutableHwStats(instance, *pipeline, true, 0, info->pgm_hash);
+    }
 }
 
 ComputePipeline::~ComputePipeline() = default;

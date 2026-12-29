@@ -168,6 +168,9 @@ public:
     u64 Flush();
     void Finish();
     void OnSubmit();
+    void NotePm4Sync() noexcept {
+        ++pm4_sync_epoch;
+    }
 
     PipelineCache& GetPipelineCache() {
         return pipeline_cache;
@@ -283,8 +286,12 @@ private:
     /// (TextureSetMemo): a hit only redoes the per-draw effects (binding flags, transitions).
     struct TextureSetEntry {
         VideoCore::ImageId id{}; ///< after the depth redirect; null descriptor when invalid
+        u32 view_gen = 0;        ///< Image::view_generation at memoization time
+        u64 image_uid = 0;       ///< Image::image_uid (catches slot reuse)
         vk::ImageView view;
         const void* backing = nullptr;
+        VAddr lookup_begin = 0;  ///< guest range of the T# used in FindImage
+        VAddr lookup_end = 0;
         VideoCore::SubresourceRange range;
         bool proxy = false; ///< sampled from the scene proxy (view: SampleProxy on each use)
     };
@@ -292,18 +299,25 @@ private:
         u64 key = 0;
         const Shader::Info* stage = nullptr;
         u64 generation = ~0ull;
+        u64 region_gen_sum = 0;
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
+        u64 last_use = 0;
         u32 count = 0;
-        static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
+        static constexpr u32 MaxImages = 32; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
     };
-    std::array<TextureSet, 32768> texture_sets{};
+    struct PendingTextureSet {
+        TextureSet* slot = nullptr;
+        u64 key = 0;
+    };
+    std::array<TextureSet, 16384> texture_sets{};
+    u64 texture_set_use_counter = 0;
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
-                             u32 first_image_idx, bool& barrier, TextureSet*& slot);
+                             u32 first_image_idx, bool& barrier, PendingTextureSet& pending);
     /// The prepared sharps of `stage` in the current prepared draw, if they fit it.
     const PreparedStage* FindPreparedStage(const Shader::Info& stage) const;
     /// Whether the helper may bind textures for this pipeline at all (fixed descriptor layout,
@@ -385,6 +399,7 @@ private:
         const VideoCore::Buffer* buffer;
         u64 offset;
         u32 size;
+        vk::PipelineStageFlags2 stage;
         bool is_written;
     };
     boost::container::static_vector<BoundBuffer, Shader::NUM_BUFFERS> bound_buffers;
@@ -407,6 +422,8 @@ private:
         bool implausible = false;
         // Memoized FindImage for bindings without mip overrides (TextureBindingMemo).
         u64 found_generation = ~0ULL;
+        u64 found_region_gen_sum = 0;
+        u64 found_uid = 0;
         VideoCore::ImageId found_id{};
         VideoCore::TextureCache::ImageDesc found_desc;
         u64 pinned = 0; ///< bind_epoch of the BindTextures call referencing found_desc
@@ -415,6 +432,20 @@ private:
         // FindImage memo holds and the image keeps this backing (TextureViewMemo).
         VideoCore::TextureCache::ViewMemo view_memo;
     };
+    bool TryReuseFoundDesc(ImageDescCacheEntry& entry, u64 global_gen);
+    struct SamplerCacheEntry {
+        u64 raw0 = 0;
+        u64 raw1 = 0;
+        VAddr bc_base = 0;
+        u32 lod_bias_bits = 0;
+        bool is_depth = false;
+        u64 sampler_gen = ~0ULL;
+        u64 touched_tick = ~0ULL;
+        u64 last_use = 0;
+        vk::Sampler handle = VK_NULL_HANDLE;
+    };
+    std::array<SamplerCacheEntry, 512> sampler_cache{};
+    u64 sampler_cache_use = 0;
     std::array<ImageDescCacheEntry, 4096> image_desc_cache{};
     u64 desc_use_counter = 0;
     /// Entries replacing pinned cache slots during one BindTextures call.
@@ -504,6 +535,7 @@ private:
     bool fault_process_pending{};
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+    u64 pm4_sync_epoch = 1;
     // bbport: two-stage draw pipeline (stage B state; the thread is the last member so it
     // stops first).
     static inline thread_local const AmdGpu::Regs* stage_regs = nullptr;

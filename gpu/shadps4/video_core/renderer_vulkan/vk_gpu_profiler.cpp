@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "bbport_prof_export.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -30,6 +31,7 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
         k.reserve(SliceQueries);
     }
     std::printf("GPU profile: on (timestamp period %.2f ns)\n", period_ns);
+    BbProf::SetGpuPassesJsonProvider([this] { return ExportJson(); });
 }
 
 void GpuProfiler::WriteTimestamp(u64 key) {
@@ -82,12 +84,71 @@ void GpuProfiler::Collect(u32 which) {
         return;
     }
     for (u32 i = 0; i + 1 < count; ++i) {
-        const double ms = double(stamps[i + 1] - stamps[i]) * period_ns / 1e6;
-        auto& total = totals[keys[which][i]];
+        const u64 key = keys[which][i];
+        const double ns = double(stamps[i + 1] - stamps[i]) * period_ns;
+        const double ms = ns / 1e6;
+        auto& total = totals[key];
         total.ms += ms;
         ++total.segments;
+        auto& cum = cumulative_totals[key];
+        cum.ms += ms;
+        ++cum.segments;
+        if (idle_key == 0) {
+            auto dit = described.find(key);
+            if (dit != described.end() && dit->second.find("GPU idle") != std::string::npos) {
+                idle_key = key;
+            }
+        }
+        if (key == idle_key && idle_key != 0) {
+            total_idle_ns.fetch_add(static_cast<u64>(ns), std::memory_order_relaxed);
+        } else {
+            total_active_ns.fetch_add(static_cast<u64>(ns), std::memory_order_relaxed);
+        }
     }
     ++frames;
+    ++cumulative_frames;
+}
+
+std::string GpuProfiler::ExportJson() const {
+    if (cumulative_frames == 0) {
+        return "{\"frames\": 0, \"total_ms_per_frame\": 0.0, \"passes\": []}";
+    }
+    std::vector<std::pair<u64, Total>> sorted(cumulative_totals.begin(), cumulative_totals.end());
+    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double sum = 0.0;
+    for (const auto& [k, t] : sorted) {
+        sum += t.ms;
+    }
+    std::string out;
+    out.reserve(sorted.size() * 140 + 128);
+    char hdr[192];
+    std::snprintf(hdr, sizeof(hdr),
+                  "{\"frames\": %llu, \"total_ms_per_frame\": %.3f, \"timestamp_period_ns\": %.3f, \"label_count\": %zu, \"passes\": [",
+                  (unsigned long long)cumulative_frames, sum / double(cumulative_frames),
+                  period_ns, sorted.size());
+    out += hdr;
+    const size_t emit = std::min<size_t>(sorted.size(), 128);
+    for (size_t i = 0; i < emit; ++i) {
+        const auto& [key, total] = sorted[i];
+        auto dit = described.find(key);
+        const std::string& label = (dit != described.end()) ? dit->second : std::string{};
+        char row[256];
+        std::snprintf(row, sizeof(row),
+                      "{\"key\": \"0x%016llx\", \"ms_per_frame\": %.4f, \"total_ms\": %.3f, \"calls_per_frame\": %.2f, \"segments\": %llu, \"label\": \"",
+                      (unsigned long long)key,
+                      total.ms / double(cumulative_frames),
+                      total.ms,
+                      double(total.segments) / double(cumulative_frames),
+                      (unsigned long long)total.segments);
+        out += row;
+        for (char ch : label) {
+            if (ch == '"' || ch == '\\') { out += '\\'; out += ch; }
+            else if (ch >= 0x20) out += ch;
+        }
+        out += (i + 1 < emit) ? "\"}," : "\"}";
+    }
+    out += "]}";
+    return out;
 }
 
 void GpuProfiler::Print() {

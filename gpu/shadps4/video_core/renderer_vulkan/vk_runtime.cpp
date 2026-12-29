@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/small_vector.hpp>
+#include "bbport_prof_export.h"
 #include "bbport_toggles.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -139,7 +140,7 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         }
     }
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::CopyBuf);
     }
 
     scheduler.Record([src_handle = src->Handle(), dst_handle = dst->Handle(),
@@ -166,7 +167,7 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, size, true)) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::CopyBuf);
     }
 
     scheduler.Record([handle = dst->Handle(), offset, size, value](vk::CommandBuffer cmdbuf) {
@@ -181,7 +182,7 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
     scheduler.EndRendering();
 
     if (IsBufferAccessed(dst, offset, sizeof(value), true)) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::CopyBuf);
     }
 
     scheduler.Record([handle = dst->Handle(), offset, value](vk::CommandBuffer cmdbuf) {
@@ -199,7 +200,11 @@ bool Runtime::Transit(VideoCore::Image* image, vk::ImageLayout dst_layout,
     if (scene_targets) scene_targets->NativeAccess(*image, dst_access);
     const size_t prev_num_barriers = static_cast<size_t>(image_barriers.size());
     image->GetBarriers(image_barriers, dst_layout, dst_access, dst_stage, subres_range);
-    return image_barriers.size() != prev_num_barriers;
+    const bool added = image_barriers.size() != prev_num_barriers;
+    if (added && BbProf::Enabled()) {
+        pending_hazard_bits |= 8u;
+    }
+    return added;
 }
 
 Runtime::TransferMark::TransferMark(Runtime& runtime, const char* what,
@@ -240,7 +245,7 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
         needs_flush |= IsBufferAccessed(src, copy.bufferOffset, copy_size);
     }
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     scheduler.Record([src_handle = src->Handle(), image = dst->GetImage(),
@@ -272,7 +277,7 @@ void Runtime::DownloadImage(VideoCore::Image* src, const VideoCore::Buffer* dst,
         needs_flush |= IsBufferAccessed(dst, copy.bufferOffset, copy_size, true);
     }
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     scheduler.Record([image = src->GetImage(), buffer = dst->Handle(),
@@ -375,7 +380,7 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
@@ -421,7 +426,7 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     needs_flush |= IsBufferAccessed(buffer, offset, copy_size);
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     const auto download_copy = buffer_copy;
@@ -445,6 +450,9 @@ void Runtime::CopyImageWithBuffer(VideoCore::Image* src, VideoCore::Image* dst,
         cmdbuf.copyBufferToImage(handle, dst_image, vk::ImageLayout::eTransferDstOptimal,
                                  upload_copy);
     });
+    if (BbProf::Enabled()) {
+        BbProf::GetCounters().vk_copy_barriers.fetch_add(1, std::memory_order_relaxed);
+    }
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
@@ -491,7 +499,7 @@ void Runtime::CopyMip(VideoCore::Image* src, VideoCore::Image* dst, u32 mip, u32
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     scheduler.Record([src_image = src->GetImage(), dst_image = dst->GetImage(),
@@ -527,7 +535,7 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                    vk::PipelineStageFlagBits2::eLateFragmentTests,
                                vk::AccessFlagBits2::eDepthStencilAttachmentWrite);
         if (needs_flush) {
-            FlushBarriers();
+            FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
         }
 
         blit_helper->ReinterpretColorAsMsDepth(
@@ -548,7 +556,7 @@ void Runtime::CopyDepthStencil(VideoCore::Image* src, VideoCore::Image* dst,
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal,
                            vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     const auto aspect_mask = src->aspect_mask & dst->aspect_mask;
@@ -596,7 +604,7 @@ void Runtime::ResolveImage(VideoCore::Image* src, VideoCore::Image* dst,
     needs_flush |= Transit(dst, vk::ImageLayout::eTransferDstOptimal, dst_stage,
                            vk::AccessFlagBits2::eTransferWrite);
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     const auto [src_layers, dst_layers] = SanitizeCopyLayers(src->info, dst->info, 1);
@@ -660,7 +668,7 @@ void Runtime::ClearImage(VideoCore::Image* dst, const VideoCore::SubresourceRang
         Transit(dst, vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eClear,
                 vk::AccessFlagBits2::eTransferWrite, range);
     if (needs_flush) {
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
     }
 
     const vk::ImageSubresourceRange vk_range = {
@@ -741,7 +749,7 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
                 .layerCount = image->info.resources.layers,
             },
         });
-        FlushBarriers();
+        FlushBarriers(false, BbProf::BarrierSite::ImgXfer);
 
         // Copy between ms and non ms backing images
         blit_helper->CopyBetweenMsImages(
@@ -757,18 +765,69 @@ void Runtime::SetBackingSamples(VideoCore::Image* image, u32 num_samples, bool c
     backing = new_backing;
 }
 
+namespace {
+constexpr vk::PipelineStageFlags2 BUFFER_DST_STAGES =
+    vk::PipelineStageFlagBits2::eDrawIndirect |
+    vk::PipelineStageFlagBits2::eIndexInput |
+    vk::PipelineStageFlagBits2::eVertexAttributeInput |
+    vk::PipelineStageFlagBits2::ePreRasterizationShaders |
+    vk::PipelineStageFlagBits2::eFragmentShader |
+    vk::PipelineStageFlagBits2::eComputeShader |
+    vk::PipelineStageFlagBits2::eCopy |
+    vk::PipelineStageFlagBits2::eClear;
+
+constexpr vk::AccessFlags2 BUFFER_DST_ACCESS =
+    vk::AccessFlagBits2::eIndirectCommandRead |
+    vk::AccessFlagBits2::eIndexRead |
+    vk::AccessFlagBits2::eVertexAttributeRead |
+    vk::AccessFlagBits2::eUniformRead |
+    vk::AccessFlagBits2::eShaderRead |
+    vk::AccessFlagBits2::eShaderWrite |
+    vk::AccessFlagBits2::eTransferRead |
+    vk::AccessFlagBits2::eTransferWrite;
+} // namespace
+
 bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                               bool check_read_access) {
+                               bool check_read_access, bool allow_cs_waw_coalesce) {
+    static const bool coalesce_cs_waw = [] {
+        const char* env = std::getenv("BB_COALESCE_CS_WAW");
+        return !(env && env[0] == '0');
+    }();
     const AddressRange range = {
         .resource = reinterpret_cast<u64>(handle),
         .range_start = offset,
         .range_end = offset + size - 1,
     };
-    bool has_access = barrier_tracker.FindRange(range, Access::Write);
-    if (check_read_access && !has_access) {
-        has_access |= barrier_tracker.FindRange(range, Access::Read);
+    const bool skip_waw = coalesce_cs_waw && allow_cs_waw_coalesce && check_read_access &&
+                          !non_cs_write_pending && current_cs_sync_epoch != 0 &&
+                          last_cs_write_epoch == current_cs_sync_epoch;
+    if (!skip_waw) {
+        if (barrier_tracker.FindRange(range, Access::Write)) {
+            has_buffer_hazard = true;
+            if (BbProf::Enabled()) {
+                auto& pc = BbProf::GetCounters();
+                if (check_read_access) {
+                    pc.vk_barrier_waw_hits.fetch_add(1, std::memory_order_relaxed);
+                    pending_hazard_bits |= 2u;
+                } else {
+                    pc.vk_barrier_raw_hits.fetch_add(1, std::memory_order_relaxed);
+                    pending_hazard_bits |= 1u;
+                }
+            }
+            return true;
+        }
+    } else if (BbProf::Enabled() && barrier_tracker.FindRange(range, Access::Write)) {
+        BbProf::GetCounters().vk_barrier_waw_coalesced.fetch_add(1, std::memory_order_relaxed);
     }
-    return has_access;
+    if (check_read_access && barrier_tracker.FindRange(range, Access::Read)) {
+        has_buffer_hazard = true;
+        if (BbProf::Enabled()) {
+            BbProf::GetCounters().vk_barrier_war_hits.fetch_add(1, std::memory_order_relaxed);
+            pending_hazard_bits |= 4u;
+        }
+        return true;
+    }
+    return false;
 }
 
 void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size,
@@ -791,11 +850,31 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         vk::AccessFlagBits2::eDepthStencilAttachmentWrite | vk::AccessFlagBits2::eTransferWrite |
         vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eTransformFeedbackWriteEXT;
 
-    // bbport: reads are tracked at 4 KiB granularity. Constant data comes from ring allocations
-    // at a new offset every draw; rounded, they land in ranges already present and the
-    // insert returns early instead of growing the tree until the next barrier flush.
-    // Wider read ranges only add barriers, never drop one.
-    if (!(src_access & WRITE_MASK) && !BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
+    // With stream_buffer ring reads skipping BarrierTracker, 4 KiB coarse rounding on arena
+    // reads caused false-positive WAR hazards on tightly packed compute buffers (e.g. 0x56d56244).
+    // Default to hybrid mode: exact byte ranges for Compute reads, 4 KiB rounding for non-Compute
+    // (graphics) reads to preserve BarrierTracker/access_memo coalescing in BindBuffers.
+    // BB_COARSE_READ_TRACKING: 0/exact (F3 all exact), 1/all (pre-F3 all 4 KiB), hybrid (default).
+    enum class CoarseReadMode : u8 { Exact, Hybrid, All };
+    static const CoarseReadMode coarse_read_mode = [] {
+        const char* env = std::getenv("BB_COARSE_READ_TRACKING");
+        if (!env || env[0] == '\0') {
+            return CoarseReadMode::Hybrid;
+        }
+        if (env[0] == '0' || env[0] == 'e' || env[0] == 'E') {
+            return CoarseReadMode::Exact;
+        }
+        if (env[0] == '1' || env[0] == 'a' || env[0] == 'A') {
+            return CoarseReadMode::All;
+        }
+        return CoarseReadMode::Hybrid;
+    }();
+    const bool use_coarse =
+        coarse_read_mode == CoarseReadMode::All ||
+        (coarse_read_mode == CoarseReadMode::Hybrid &&
+         !(src_stage & vk::PipelineStageFlagBits2::eComputeShader));
+    if (use_coarse && !(src_access & WRITE_MASK) &&
+        !BbToggle::Disabled(BbToggle::CoarseReadTracking)) {
         range.range_start &= ~u64{0xFFF};
         range.range_end |= 0xFFF;
     }
@@ -817,9 +896,17 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
         memo = {range.resource, range.range_start, range.range_end, access_epoch, u32(access)};
     };
     if (src_access & WRITE_MASK) {
+        if (src_stage == vk::PipelineStageFlagBits2::eComputeShader && current_cs_sync_epoch != 0) {
+            if (last_cs_write_epoch == 0) {
+                last_cs_write_epoch = current_cs_sync_epoch;
+            } else if (last_cs_write_epoch != current_cs_sync_epoch) {
+                non_cs_write_pending = true;
+            }
+        } else {
+            non_cs_write_pending = true;
+        }
         insert(Access::Write);
-    }
-    if (src_access & READ_MASK) {
+    } else if (src_access & READ_MASK) {
         insert(Access::Read);
     }
 
@@ -827,42 +914,78 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     memory_barrier.srcAccessMask |= src_access & WRITE_MASK;
 }
 
-void Runtime::FlushBarriers() {
+void Runtime::FlushBarriers(bool force_memory, BbProf::BarrierSite site) {
     BeforeImageAccess();
-    vk::DependencyInfo dep_info{};
 
-    if (memory_barrier.srcStageMask) {
-        dep_info.pMemoryBarriers = &memory_barrier;
-        dep_info.memoryBarrierCount = 1U;
-    }
-    if (!image_barriers.empty()) {
-        dep_info.pImageMemoryBarriers = image_barriers.data();
-        dep_info.imageMemoryBarrierCount = static_cast<u32>(image_barriers.size());
-    }
+    const bool flush_memory = (force_memory || has_buffer_hazard) &&
+                              (memory_barrier.srcStageMask != vk::PipelineStageFlagBits2::eNone);
+    const bool flush_images = !image_barriers.empty();
 
-    if (!dep_info.memoryBarrierCount && !dep_info.imageMemoryBarrierCount) {
+    if (!flush_memory && !flush_images) {
+        if (force_memory) {
+            has_buffer_hazard = false;
+            pending_hazard_bits &= ~7u;
+        }
         return;
     }
 
+    vk::MemoryBarrier2 mem = memory_barrier;
+    if (flush_memory) {
+        mem.dstStageMask = BUFFER_DST_STAGES;
+        mem.dstAccessMask = (mem.srcAccessMask == vk::AccessFlagBits2::eNone)
+                                ? vk::AccessFlagBits2::eNone
+                                : BUFFER_DST_ACCESS;
+    }
+
     scheduler.EndRendering();
-    scheduler.Record([memory = memory_barrier, has_memory = dep_info.memoryBarrierCount != 0,
-                      images = scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
-                          image_barriers.data(), image_barriers.size()))](vk::CommandBuffer cmdbuf) {
+    if (BbProf::Enabled()) {
+        auto& pc = BbProf::GetCounters();
+        pc.vk_barrier_flushes.fetch_add(1, std::memory_order_relaxed);
+        pc.vk_barrier_flushes_by_site[static_cast<size_t>(site)].fetch_add(
+            1, std::memory_order_relaxed);
+        if (flush_memory) {
+            pc.vk_barriers_mem.fetch_add(1, std::memory_order_relaxed);
+            if (mem.srcAccessMask == vk::AccessFlagBits2::eNone) {
+                pc.vk_barrier_flushes_mem_war_only.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                pc.vk_barrier_flushes_mem_write.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else {
+            pc.vk_barrier_flushes_img_only.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (flush_images) {
+            pc.vk_barriers_img.fetch_add(image_barriers.size(), std::memory_order_relaxed);
+        }
+    }
+    scheduler.Record([memory = mem, has_memory = flush_memory,
+                      images = flush_images
+                                   ? scheduler.RecordData(std::span<const vk::ImageMemoryBarrier2>(
+                                         image_barriers.data(), image_barriers.size()))
+                                   : std::span<const vk::ImageMemoryBarrier2>{}](
+                         vk::CommandBuffer cmdbuf) {
         const vk::DependencyInfo info = {
             .memoryBarrierCount = has_memory ? 1U : 0U,
             .pMemoryBarriers = has_memory ? &memory : nullptr,
             .imageMemoryBarrierCount = static_cast<u32>(images.size()),
-            .pImageMemoryBarriers = images.data(),
+            .pImageMemoryBarriers = images.empty() ? nullptr : images.data(),
         };
         cmdbuf.pipelineBarrier2(info);
     });
 
-    memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
-    memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
-
-    image_barriers.clear();
-    barrier_tracker.Clear();
-    ++access_epoch;
+    if (flush_images) {
+        image_barriers.clear();
+        pending_hazard_bits &= ~8u;
+    }
+    if (flush_memory || force_memory) {
+        memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
+        memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;
+        barrier_tracker.Clear();
+        ++access_epoch;
+        has_buffer_hazard = false;
+        pending_hazard_bits &= ~7u;
+        last_cs_write_epoch = 0;
+        non_cs_write_pending = false;
+    }
 }
 
 } // namespace Vulkan

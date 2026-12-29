@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "bbport_prof_export.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
@@ -93,9 +94,30 @@ public:
                       vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access);
 
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
-                          bool check_read_access = false);
+                          bool check_read_access = false,
+                          bool allow_cs_waw_coalesce = false);
 
-    void FlushBarriers();
+    void SetComputeSyncEpoch(u64 epoch) noexcept {
+        current_cs_sync_epoch = epoch;
+    }
+    void InvalidateComputeSyncEpoch() noexcept {
+        current_cs_sync_epoch = 0;
+    }
+
+    void FlushBarriers(bool force_memory = true,
+                       BbProf::BarrierSite site = BbProf::BarrierSite::Other);
+
+    u32 ConsumeHazardBits() noexcept {
+        const u32 bits = pending_hazard_bits;
+        pending_hazard_bits = 0;
+        return bits;
+    }
+    bool HasPendingBufferHazard() const noexcept {
+        return has_buffer_hazard;
+    }
+    bool HasPendingImageBarriers() const noexcept {
+        return !image_barriers.empty();
+    }
 
     /// bbport: runs before this thread changes image state (layouts, pending image
     /// barriers): the rasterizer joins its texture binding helper there (BindHelper).
@@ -130,6 +152,11 @@ private:
     };
     std::array<AccessMemo, 512> access_memo{};
     u32 access_epoch = 1;
+    bool has_buffer_hazard = false;
+    u32 pending_hazard_bits = 0; // bit 0: RAW, bit 1: WAW, bit 2: WAR, bit 3: IMG
+    u64 current_cs_sync_epoch = 0;
+    u64 last_cs_write_epoch = 0;
+    bool non_cs_write_pending = false;
 };
 
 } // namespace Vulkan

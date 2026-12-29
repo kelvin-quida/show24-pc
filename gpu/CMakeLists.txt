@@ -46,15 +46,39 @@ if (BB_LTO)
 endif()
 if (BB_PGO STREQUAL "generate")
     # Atomic counters: the GPU, recording, preparation and copy threads run the same code.
-    add_compile_options(-fprofile-generate=${BB_PGO_DIR} -fprofile-update=atomic)
-    add_link_options(-fprofile-generate=${BB_PGO_DIR})
+    add_compile_options("-fprofile-generate=${BB_PGO_DIR}" -fprofile-update=atomic)
+    add_link_options("-fprofile-generate=${BB_PGO_DIR}")
     add_compile_definitions(BB_PGO_GENERATE)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/include")
+        set(_bb_pgo_header "${CMAKE_CURRENT_BINARY_DIR}/include/bb_pgo_dir.h")
+        set(_bb_pgo_content "#pragma once\n#define BB_PGO_DIR_PATH \"${BB_PGO_DIR}\"\n")
+        set(_bb_pgo_existing "")
+        if (EXISTS "${_bb_pgo_header}")
+            file(READ "${_bb_pgo_header}" _bb_pgo_existing)
+        endif()
+        if (NOT _bb_pgo_existing STREQUAL _bb_pgo_content)
+            file(WRITE "${_bb_pgo_header}" "${_bb_pgo_content}")
+        endif()
+    endif()
 elseif (BB_PGO STREQUAL "use")
-    # Partial training keeps unprofiled code optimized normally; counters from concurrent
-    # threads can be slightly inconsistent (correction). Functions changed since the profile
-    # (or built differently for it, bbgpu_init) are compiled without it.
-    add_compile_options(-fprofile-use=${BB_PGO_DIR} -fprofile-partial-training
-                        -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        if (IS_DIRECTORY "${BB_PGO_DIR}")
+            set(_bb_pgo_file "${BB_PGO_DIR}/merged.profdata")
+        else()
+            set(_bb_pgo_file "${BB_PGO_DIR}")
+        endif()
+        if (NOT EXISTS "${_bb_pgo_file}")
+            message(FATAL_ERROR "BB_PGO=use (Clang): merged profile not found at '${_bb_pgo_file}'. Run llvm-profdata merge first.")
+        endif()
+        add_compile_options("-fprofile-use=${_bb_pgo_file}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+    else()
+        # Partial training keeps unprofiled code optimized normally; counters from concurrent
+        # threads can be slightly inconsistent (correction). Functions changed since the profile
+        # (or built differently for it, bbgpu_init) are compiled without it.
+        add_compile_options(-fprofile-use=${BB_PGO_DIR} -fprofile-partial-training
+                            -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch)
+    endif()
 endif()
 
 find_package(Vulkan REQUIRED)

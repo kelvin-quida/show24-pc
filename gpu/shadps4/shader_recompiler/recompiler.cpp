@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <magic_enum/magic_enum.hpp>
+#include "bbport_prof_export.h"
 #include "common/logging/classes.h"
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/frontend/decode.h"
@@ -75,11 +77,26 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Gcn::GcnCodeSlice slice(code.data(), code.data() + code.size());
     Gcn::GcnDecodeContext decoder;
 
+    const bool prof_sh = BbProf::ShaderProfileEnabled();
+    auto& tr_stats = BbProf::ThreadLastTranslate();
+    if (prof_sh) {
+        tr_stats = {};
+    }
+    const auto t_start = prof_sh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto ns_since = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) -> uint64_t {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+    };
+
     // Decode and save instructions
     IR::Program program{info};
     program.ins_list.reserve(code.size());
     while (!slice.atEnd()) {
         program.ins_list.emplace_back(decoder.decodeInstruction(slice));
+    }
+    const auto t_decode = prof_sh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof_sh) {
+        tr_stats.decode_ns = ns_since(t_start, t_decode);
+        tr_stats.gcn_insns = static_cast<uint32_t>(program.ins_list.size());
     }
     // bbport diagnosis: BB_DUMP_GCN=<dir>: the decoded PS4 instructions of each translated shader
     // (<dir>/<stage>_<hash>.gcn.txt), with operand fields, codes and modifiers.
@@ -125,7 +142,17 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     // Create control flow graph
     Common::ObjectPool<Gcn::Block> gcn_block_pool{64};
     Gcn::CFG cfg{gcn_block_pool, program.ins_list};
+    const auto t_cfg = prof_sh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof_sh) {
+        tr_stats.cfg_ns = ns_since(t_decode, t_cfg);
+        tr_stats.gcn_bbs = static_cast<uint32_t>(std::distance(cfg.begin(), cfg.end()));
+    }
     EmitControlFlowGraph(program, pools, cfg, runtime_info, profile);
+    const auto t_ir = prof_sh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof_sh) {
+        tr_stats.ir_translate_ns = ns_since(t_cfg, t_ir);
+        tr_stats.ir_bbs_pre = static_cast<uint32_t>(program.blocks.size());
+    }
 
     // On NVIDIA GPUs HW interpolation of clip distance values seems broken, and we need to emulate
     // it with expensive discard in PS.
@@ -167,11 +194,19 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
         ir_block->ssa_state.Reset();
     }
     Shader::Optimization::LowerPhisToRegsPass(program);
+    const auto t_opt_pre = prof_sh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof_sh) {
+        tr_stats.opt_unstructured_ns = ns_since(t_ir, t_opt_pre);
+    }
 
     // Structurize control flow graph and create program.
     program.syntax_list = Shader::Gcn::BuildASL(pools, cfg, info);
     program.blocks = GenerateBlocks(program.syntax_list);
     program.post_order_blocks = Shader::IR::PostOrder(program.syntax_list.front().data.block);
+    const auto t_struct = prof_sh ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof_sh) {
+        tr_stats.structurize_ns = ns_since(t_opt_pre, t_struct);
+    }
 
     // Run optimization passes on structured graph
     Shader::Optimization::SsaRepairPass(program);
@@ -186,6 +221,17 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
+    if (prof_sh) {
+        const auto t_end = std::chrono::steady_clock::now();
+        tr_stats.opt_structured_ns = ns_since(t_struct, t_end);
+        tr_stats.ir_bbs_post = static_cast<uint32_t>(program.blocks.size());
+        uint32_t insn_cnt = 0;
+        for (const auto* blk : program.blocks) {
+            if (blk) insn_cnt += static_cast<uint32_t>(blk->size());
+        }
+        tr_stats.ir_insns = insn_cnt;
+        tr_stats.valid = true;
+    }
 
     return program;
 }

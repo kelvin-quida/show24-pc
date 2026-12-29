@@ -8,6 +8,7 @@
 #include "bbport_toggles.h"
 
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_set>
@@ -94,6 +95,53 @@ public:
         return registry_generation.load(std::memory_order_acquire);
     }
 
+    static constexpr u32 RegionShift = 18; ///< 256 KiB stripes
+    static constexpr u32 RegionBuckets = 4096;
+    static constexpr u32 RegionMask = RegionBuckets - 1;
+
+    static constexpr u32 ImageCountShift = 16;         ///< 64 KiB stripes
+    static constexpr u32 ImageCountBuckets = 1u << 17; ///< 131072 buckets = 8 GiB zero-aliasing
+    static constexpr u32 ImageCountMask = ImageCountBuckets - 1;
+
+    /// bbport: sum of per-region image registration generations covering [begin, end).
+    [[nodiscard]] u64 RegionGenerationSum(VAddr begin, VAddr end) const noexcept {
+        if (end <= begin) {
+            return 0;
+        }
+        const u64 first = begin >> RegionShift;
+        const u64 last = (end - 1) >> RegionShift;
+        u64 sum = 0;
+        if (last - first >= RegionBuckets) {
+            for (const auto& g : region_generations) {
+                sum += g.load(std::memory_order_acquire);
+            }
+            return sum;
+        }
+        for (u64 r = first; r <= last; ++r) {
+            sum += region_generations[r & RegionMask].load(std::memory_order_acquire);
+        }
+        return sum;
+    }
+
+    [[nodiscard]] bool IsImageRegistered(ImageId id, u64 expected_uid) const noexcept {
+        if (!slot_images.is_allocated(id)) {
+            return false;
+        }
+        const Image& image = slot_images[id];
+        const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
+                              .load(std::memory_order_acquire);
+        return (flags & static_cast<u32>(ImageFlagBits::Registered)) != 0 &&
+               image.image_uid == expected_uid;
+    }
+
+    [[nodiscard]] u64 SamplerGeneration() const noexcept {
+        return sampler_generation.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] u64 GcTick() const noexcept {
+        return gc_tick;
+    }
+
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
     /// FindImage also does happens in UpdateImage (FindTexture), which every binding reaches.
     void MarkFound(ImageId image_id) {
@@ -148,42 +196,42 @@ public:
     /// Retrieves the depth target with specified properties
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
-    /// bbport: whether UpdateImage has nothing to do for this image (its fast path).
-    [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
+    /// bbport: whether the image is registered, clean, and tracked (ignoring LRU touch tick).
+    [[nodiscard]] bool IsCleanAndTracked(ImageId image_id) const noexcept {
         const Image& image = slot_images[image_id];
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
         constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         return (flags & (Dirty | Registered)) == Registered &&
-               image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
-               image.lru_touched_tick == gc_tick;
+               image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end;
+    }
+
+    /// bbport: whether UpdateImage has nothing to do for this image (its fast path).
+    [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
+        return IsCleanAndTracked(image_id) && slot_images[image_id].lru_touched_tick == gc_tick;
     }
 
     /// Updates image contents if it was modified by CPU.
     void UpdateImage(ImageId image_id) {
-        // bbport: a clean image already tracked and touched in this GC period needs nothing.
-        // Every texture binding comes here; the mutex (shared with the fault handlers of the
-        // guest threads) was ~3% of the GPU thread. Flags are read atomically: an invalidation
-        // racing with this check races the same way with the locked path.
+        // bbport: a clean image already tracked needs nothing on guest sync; TouchImage is
+        // only called from the GPU/draw thread (same thread as GC and Register/Unregister).
         if (!BbToggle::Disabled(BbToggle::UpdateImageFastPath)) {
-            const Image& image = slot_images[image_id];
-            const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
+            Image& image = slot_images[image_id];
+            const u32 flags = std::atomic_ref<u32>(reinterpret_cast<u32&>(image.flags))
                                   .load(std::memory_order_acquire);
             constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
             constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
             if ((flags & (Dirty | Registered)) == Registered &&
-                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
-                image.lru_touched_tick == gc_tick) {
+                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end) {
+                TouchImage(image);
                 return;
             }
         }
-        std::scoped_lock lock{mutex};
-        Image& image = slot_images[image_id];
-        TrackImage(image_id);
-        TouchImage(image);
-        RefreshImage(image);
+        UpdateImageSlow(image_id);
     }
+
+    void UpdateImageSlow(ImageId image_id);
 
     /// Resolves overlap between existing cache image and pending merged image
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,
@@ -217,6 +265,14 @@ public:
         auto& image = slot_images[id];
         TouchImage(image);
         return image;
+    }
+
+    [[nodiscard]] Image& GetImageNoTouch(ImageId id) noexcept {
+        return slot_images[id];
+    }
+
+    [[nodiscard]] const Image& GetImageNoTouch(ImageId id) const noexcept {
+        return slot_images[id];
     }
 
     /// Retrieves the image view with the specified id.
@@ -393,7 +449,78 @@ private:
     void DeleteImage(ImageId image_id);
 
     /// Touch the image in the LRU cache.
-    void TouchImage(const Image& image);
+    void TouchImage(const Image& image) {
+        if (image.lru_touched_tick == gc_tick) [[likely]] {
+            return;
+        }
+        TouchImageSlow(image);
+    }
+    void TouchImageSlow(const Image& image);
+
+    /// Bump per-region registration generation for [addr, addr + size) (caller holds `mutex`).
+    void BumpRegionGeneration(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return;
+        }
+        const u64 first = addr >> RegionShift;
+        const u64 last = (addr + size - 1) >> RegionShift;
+        if (last - first >= RegionBuckets) {
+            for (auto& g : region_generations) {
+                g.store(g.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            }
+            return;
+        }
+        for (u64 r = first; r <= last; ++r) {
+            auto& g = region_generations[r & RegionMask];
+            g.store(g.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        }
+    }
+
+    /// Update per-region registered image counts for lock-free InvalidateMemory* early-outs.
+    void AdjustRegionImageCount(VAddr addr, u64 size, s32 delta) noexcept {
+        if (size == 0) {
+            return;
+        }
+        const u64 first = addr >> ImageCountShift;
+        const u64 last = (addr + size - 1) >> ImageCountShift;
+        if (last - first >= ImageCountBuckets) {
+            for (u32 b = 0; b < ImageCountBuckets; ++b) {
+                auto& c = region_image_counts[b];
+                if (delta > 0) {
+                    c.fetch_add(u16{1}, std::memory_order_release);
+                } else {
+                    c.fetch_sub(u16{1}, std::memory_order_release);
+                }
+            }
+            return;
+        }
+        for (u64 r = first; r <= last; ++r) {
+            auto& c = region_image_counts[r & ImageCountMask];
+            if (delta > 0) {
+                c.fetch_add(u16{1}, std::memory_order_release);
+            } else {
+                c.fetch_sub(u16{1}, std::memory_order_release);
+            }
+        }
+    }
+
+    /// Lock-free check whether any registered image overlaps the 64 KiB stripe(s) of [addr, addr + size).
+    [[nodiscard]] bool HasAnyImageInRegion(VAddr addr, u64 size) const noexcept {
+        if (size == 0) {
+            return false;
+        }
+        const u64 first = addr >> ImageCountShift;
+        const u64 last = (addr + size - 1) >> ImageCountShift;
+        if (last - first >= ImageCountBuckets) {
+            return true;
+        }
+        for (u64 r = first; r <= last; ++r) {
+            if (region_image_counts[r & ImageCountMask].load(std::memory_order_acquire) != 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     void FreeImage(ImageId image_id) {
         UntrackImage(image_id);
@@ -426,6 +553,9 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
+    u64 last_mem_query_tick = 0;
+    u64 last_mem_query_tracked_bytes = 0;
+    u64 last_mem_query_budget = 0;
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
@@ -462,6 +592,9 @@ private:
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
     std::atomic<u64> registry_generation{0};
+    std::array<std::atomic<u64>, RegionBuckets> region_generations{};
+    std::unique_ptr<std::atomic<u16>[]> region_image_counts;
+    std::atomic<u64> sampler_generation{0};
     u32 button_prompt_switches = 0;
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;

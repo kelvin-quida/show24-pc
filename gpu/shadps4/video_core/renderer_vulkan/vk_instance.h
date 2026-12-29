@@ -328,6 +328,10 @@ public:
         return shader_clock && shader_clock_features.shaderSubgroupClock;
     }
 
+    bool IsPipelineExecutablePropertiesSupported() const noexcept {
+        return pipeline_executable_properties;
+    }
+
     /// Returns the vendor ID of the physical device
     u32 GetVendorID() const {
         return properties.vendorID;
@@ -523,6 +527,7 @@ public:
 
     /// bbport: one line with the memory split (BB_VRAM_LOG).
     void ReportMemory(const char* why = "") const;
+    std::string SnapshotMemoryJson() const;
 
     /// Returns the total memory budget available to the device.
     [[nodiscard]] u64 GetTotalMemoryBudget() const {
@@ -610,6 +615,7 @@ private:
     bool image_view_min_lod{};
     bool shader_clock{};
     bool compute_shader_derivatives{};
+    bool pipeline_executable_properties{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
     bool supports_memory_budget{};
     bool supports_block_texel_view{};

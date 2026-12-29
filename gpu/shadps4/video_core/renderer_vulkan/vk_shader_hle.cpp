@@ -108,7 +108,7 @@ static bool MultiCopy(Rasterizer& rasterizer, const VideoCore::Buffer* src,
     const u64 src_size = src_max - src_min, dst_size = dst_max - dst_min;
     if (runtime.IsBufferAccessed(src, src_min, src_size) ||
         runtime.IsBufferAccessed(dst, dst_min, dst_size, true)) {
-        runtime.FlushBarriers();
+        runtime.FlushBarriers(false, BbProf::BarrierSite::CopyBuf);
     }
     const u32 count = static_cast<u32>(copies.size());
     scheduler.Record([src = src->Handle(), dst = dst->Handle(), table = stream.Handle(), src_min,

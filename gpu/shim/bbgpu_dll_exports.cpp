@@ -15,6 +15,7 @@
 #include <windows.h>
 #endif
 
+#include "bbport_prof_export.h"
 #include "bbport_toggles.h"
 #include "common/types.h"
 #include "bbgpu_abi.h"
@@ -87,8 +88,23 @@ extern "C" {
 __thread sigjmp_buf* runtime_fault_recover = nullptr;
 uint64_t runtime_disabled_optimizations = 0;
 
-uint64_t runtime_wait_begin(void) { return 0; }
-void runtime_wait_end(const char*, uint64_t) {}
+uint64_t runtime_wait_begin(void) {
+    if (!BbProf::WaitStatsEnabled()) return 0;
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+void runtime_wait_end(const char* kind, uint64_t start) {
+    if (!start || !BbProf::WaitStatsEnabled()) return;
+    const uint64_t now = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (now > start) {
+        BbProf::RecordWait(kind, now - start);
+    }
+}
 
 int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
     if (g_has_cbs && g_host_cbs.memory_is_mapped) {
@@ -241,6 +257,10 @@ BBGPU_EXPORT int bbgpu_get_symbol(unsigned index, const char** out_nid, const ch
 
 BBGPU_EXPORT void bbgpu_flush_pipeline_cache(void) {
     Vulkan::FlushPipelineCacheForExit();
+}
+
+BBGPU_EXPORT void bbgpu_flush_profile(const char* out_dir) {
+    BbProf::Flush(out_dir);
 }
 
 BBGPU_EXPORT void bbgpu_poll_pad_state(BbGpuPadState* out) {

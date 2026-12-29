@@ -100,7 +100,7 @@ private:
     void FindPresentMode();
 
     /// Sets the surface properties according to device capabilities
-    void SetSurfaceProperties();
+    bool SetSurfaceProperties();
 
     /// Destroys current swapchain resources
     void Destroy();

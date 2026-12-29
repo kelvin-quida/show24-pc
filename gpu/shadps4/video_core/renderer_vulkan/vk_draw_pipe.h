@@ -39,11 +39,17 @@ public:
 
     DrawPipe(Handler handler_, void* context_) : handler{handler_}, context{context_} {
         ring = std::make_unique<u8[]>(Capacity);
+        FaultService::wake_ctx = this;
+        FaultService::wake = [](void* ctx) { static_cast<DrawPipe*>(ctx)->WakeDrainer(); };
         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
 
     ~DrawPipe() {
         Drain();
+        if (FaultService::wake_ctx == this) {
+            FaultService::wake = nullptr;
+            FaultService::wake_ctx = nullptr;
+        }
         thread.request_stop();
         published.fetch_add(0, std::memory_order_seq_cst);
         wake.fetch_add(1, std::memory_order_seq_cst);
@@ -115,12 +121,26 @@ public:
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
         const u64 start = __rdtsc();
+        static const bool drain_futex = [] {
+            const char* env = std::getenv("BB_DRAIN_FUTEX");
+            return !(env && env[0] == '0');
+        }();
         for (u32 spins = 0; consumed.load(std::memory_order_acquire) != head ||
                             prio_pending.load(std::memory_order_acquire) != 0;
              ++spins) {
             FaultService::Poll(false);
             if (spins < 4096) {
                 __builtin_ia32_pause();
+            } else if (drain_futex) {
+                const u32 seen = drain_wake.load(std::memory_order_seq_cst);
+                drainer_sleeping.store(true, std::memory_order_seq_cst);
+                if ((consumed.load(std::memory_order_seq_cst) != head ||
+                     prio_pending.load(std::memory_order_seq_cst) != 0) &&
+                    FaultService::pending.load(std::memory_order_seq_cst) == 0) {
+                    drain_wake.wait(seen, std::memory_order_seq_cst);
+                }
+                drainer_sleeping.store(false, std::memory_order_relaxed);
+                spins = 0;
             } else {
                 std::this_thread::yield();
             }
@@ -190,6 +210,11 @@ private:
             // and sleep only after a longer pause (between frames).
             u64 available = published.load(std::memory_order_acquire);
             if (available == at) {
+                // Stage B caught up with published; Dekker fence before checking drainer_sleeping.
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (drainer_sleeping.load(std::memory_order_relaxed)) {
+                    WakeDrainer();
+                }
                 // With few hardware threads (Steam Deck: 8) a long spin takes time from the
                 // game's own threads. BB_PIPE_SPIN_US overrides.
                 static const auto spin_time = std::chrono::microseconds([] {
@@ -246,7 +271,17 @@ private:
         for (auto& task : tasks) {
             task();
         }
-        prio_pending.fetch_sub(static_cast<u32>(tasks.size()), std::memory_order_release);
+        prio_pending.fetch_sub(static_cast<u32>(tasks.size()), std::memory_order_seq_cst);
+        if (drainer_sleeping.load(std::memory_order_seq_cst)) {
+            WakeDrainer();
+        }
+    }
+
+    void WakeDrainer() noexcept {
+        if (drainer_sleeping.load(std::memory_order_seq_cst)) {
+            drain_wake.fetch_add(1, std::memory_order_seq_cst);
+            drain_wake.notify_one();
+        }
     }
 
     static inline thread_local bool on_stage_b = false;
@@ -259,6 +294,8 @@ private:
     alignas(64) std::atomic<u64> consumed{0};
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
+    alignas(64) std::atomic<u32> drain_wake{0};
+    std::atomic<bool> drainer_sleeping{false};
     std::mutex prio_mutex;
     std::vector<Common::UniqueFunction<void>> prio_tasks;
     alignas(64) std::atomic<u32> prio_pending{0};

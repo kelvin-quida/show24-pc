@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_prof_export.h"
 #include "bbport_toggles.h"
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,7 @@ UniqueImage::~UniqueImage() {
 
 void UniqueImage::Destroy() {
     if (image) {
+        BbProf::RecordGpuFree(true, vram_bytes);
         vmaDestroyImage(allocator, image, allocation);
         image = vk::Image{};
         allocation = {};
@@ -279,6 +281,8 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance.GetDevice(), instance.GetAllocator()};
     backing->image.Create(image_ci);
+    BbProf::RecordGpuAlloc(true, backing->image.vram_bytes, info.guest_size, info.size.width,
+                           info.size.height, static_cast<u32>(supported_format));
     // bbport diagnosis: BB_IMAGE_LOG=1 names every image with its Vulkan handle (matched against
     // the GPU crash address report).
     static const bool image_log = [] {

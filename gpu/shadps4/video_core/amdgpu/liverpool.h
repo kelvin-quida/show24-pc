@@ -184,9 +184,10 @@ public:
                 sem.release();
             });
             ++num_commands;
-            Vulkan::FaultService::pending.fetch_add(1, std::memory_order_release);
+            Vulkan::FaultService::pending.fetch_add(1, std::memory_order_seq_cst);
             submit_cv.notify_one();
         }
+        Vulkan::FaultService::Notify();
         sem.acquire();
     }
 

@@ -9,6 +9,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "bbport_prof_export.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -140,6 +141,7 @@ void UniqueBuffer::Destroy() {
         ForgetBda(bda_addr);
     }
     if (vram_bytes) {
+        BbProf::RecordGpuFree(false, vram_bytes);
         Vulkan::Vram::buffer_bytes.fetch_sub(vram_bytes, std::memory_order_relaxed);
         vram_bytes = 0;
     }
@@ -218,6 +220,7 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         if (placed & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
             vram_bytes = buffer_ci.size;
             Vulkan::Vram::buffer_bytes.fetch_add(vram_bytes, std::memory_order_relaxed);
+            BbProf::RecordGpuAlloc(false, vram_bytes, 0, 0, 0, 0);
         }
     } else {
         buffer_ci.flags |=

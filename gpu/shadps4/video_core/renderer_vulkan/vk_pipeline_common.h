@@ -60,6 +60,9 @@ public:
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
 
+    static void CollectPipelineExecutableHwStats(const Instance& instance, vk::Pipeline pipe,
+                                                 bool is_compute, u64 vs_hash, u64 ps_or_cs_hash);
+
 protected:
     [[nodiscard]] std::string GetDebugString() const;
 

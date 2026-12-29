@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_xess.h"
+#include "bbport_prof_export.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_vram.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -429,6 +430,8 @@ bool Instance::CreateDevice() {
     }
     const bool address_report =
         AddressReportEnabled() && add_extension(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+    pipeline_executable_properties =
+        BbProf::Enabled() && add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -683,12 +686,18 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceAddressBindingReportFeaturesEXT{
             .reportAddressBinding = true,
         },
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
+            .pipelineExecutableInfo = true,
+        },
     };
     if (!g_device_fault_ext) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
     }
     if (!address_report) {
         device_chain.unlink<vk::PhysicalDeviceAddressBindingReportFeaturesEXT>();
+    }
+    if (!pipeline_executable_properties) {
+        device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     }
 
     if (!custom_border_color) {
@@ -1079,6 +1088,72 @@ void Instance::ReportMemory(const char* why) const {
                 (unsigned long long)Vram::failed_allocs.load(),
                 (unsigned long long)Vram::recovered_allocs.load(),
                 (unsigned long long)Vram::host_fallbacks.load());
+}
+
+std::string Instance::SnapshotMemoryJson() const {
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    vk::PhysicalDeviceMemoryProperties2 props = {.pNext = &budget};
+    physical_device.getMemoryProperties2(&props);
+    u64 usage = 0, heap_budget = 0, size = 0;
+    std::string heaps = "[";
+    for (u32 h = 0; h < props.memoryProperties.memoryHeapCount; ++h) {
+        const auto& mh = props.memoryProperties.memoryHeaps[h];
+        const bool is_dev = bool(mh.flags & vk::MemoryHeapFlagBits::eDeviceLocal);
+        if (is_dev) {
+            usage += budget.heapUsage[h];
+            heap_budget += budget.heapBudget[h];
+            size += mh.size;
+        }
+        char row[256];
+        std::snprintf(row, sizeof(row),
+                      "{\"index\": %u, \"device_local\": %s, \"size_mib\": %.2f, \"usage_mib\": %.2f, \"budget_mib\": %.2f}%s",
+                      h, is_dev ? "true" : "false",
+                      double(mh.size) / (1024.0 * 1024.0),
+                      double(budget.heapUsage[h]) / (1024.0 * 1024.0),
+                      double(budget.heapBudget[h]) / (1024.0 * 1024.0),
+                      (h + 1 < props.memoryProperties.memoryHeapCount) ? "," : "");
+        heaps += row;
+    }
+    heaps += "]";
+
+    VmaBudget vma[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(allocator, vma);
+    u64 vma_blocks = 0, vma_allocs = 0, vma_count = 0, vma_block_count = 0;
+    for (const size_t heap : valid_heaps) {
+        vma_blocks += vma[heap].statistics.blockBytes;
+        vma_allocs += vma[heap].statistics.allocationBytes;
+        vma_count += vma[heap].statistics.allocationCount;
+        vma_block_count += vma[heap].statistics.blockCount;
+    }
+    char out[1024];
+    std::snprintf(out, sizeof(out),
+                  "{\"device_memory_mib\": %.2f, \"process_usage_mib\": %.2f, \"driver_budget_mib\": %.2f, "
+                  "\"vma_block_count\": %llu, \"vma_alloc_count\": %llu, \"vma_block_mib\": %.2f, \"vma_alloc_mib\": %.2f, "
+                  "\"vma_frag_mib\": %.2f, \"max_alloc_count\": %u, "
+                  "\"image_count\": %llu, \"image_mib\": %.2f, "
+                  "\"arena_count\": %llu, \"arena_mib\": %.2f, \"arena_host_mib\": %.2f, "
+                  "\"buffer_mib\": %.2f, \"failed_allocs\": %llu, \"recovered_allocs\": %llu, \"host_fallbacks\": %llu, "
+                  "\"heaps\": %s}",
+                  double(size) / (1024.0 * 1024.0),
+                  double(usage) / (1024.0 * 1024.0),
+                  double(heap_budget) / (1024.0 * 1024.0),
+                  (unsigned long long)vma_block_count,
+                  (unsigned long long)vma_count,
+                  double(vma_blocks) / (1024.0 * 1024.0),
+                  double(vma_allocs) / (1024.0 * 1024.0),
+                  double(vma_blocks > vma_allocs ? vma_blocks - vma_allocs : 0) / (1024.0 * 1024.0),
+                  properties.limits.maxMemoryAllocationCount,
+                  (unsigned long long)Vram::image_count.load(),
+                  double(Vram::image_bytes.load()) / (1024.0 * 1024.0),
+                  (unsigned long long)Vram::arena_count.load(),
+                  double(Vram::arena_bytes.load()) / (1024.0 * 1024.0),
+                  double(Vram::arena_host_bytes.load()) / (1024.0 * 1024.0),
+                  double(Vram::buffer_bytes.load()) / (1024.0 * 1024.0),
+                  (unsigned long long)Vram::failed_allocs.load(),
+                  (unsigned long long)Vram::recovered_allocs.load(),
+                  (unsigned long long)Vram::host_fallbacks.load(),
+                  heaps.c_str());
+    return out;
 }
 
 vk::FormatFeatureFlags2 Instance::GetFormatFeatureFlags(vk::Format format) const {
