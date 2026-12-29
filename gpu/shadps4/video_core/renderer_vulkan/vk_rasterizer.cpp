@@ -2239,12 +2239,31 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 }
 
 void Rasterizer::NoteSmallWrittenBuffers(const Shader::Info& stage) {
+    constexpr u64 Mlb17AutoExposureHash = 0xfb6421ceull;
+    constexpr u32 Mlb17AutoExposureSize = 48;
     static const bool enabled = [] {
         // Off by default: in U3's Cartagena square it halved the frame rate (94 -> 46 FPS).
         const char* env = std::getenv("BB_READBACK_SMALL_BUFFERS");
         return env && env[0] == '1';
     }();
-    if (!enabled) {
+    static const bool disabled_env = [] {
+        const char* small_env = std::getenv("BB_READBACK_SMALL_BUFFERS");
+        const char* mlb17_env = std::getenv("BB_MLB17_EXPOSURE_READBACK");
+        return (small_env && small_env[0] == '0') || (mlb17_env && mlb17_env[0] == '0');
+    }();
+    static const bool mlb17_exposure = [] {
+        if (disabled_env || enabled) {
+            return false;
+        }
+        const bool is_mlb17 = Common::ElfInfo::Instance().GameSerial() == "CUSA06387";
+        if (is_mlb17) {
+            std::puts("MLB 17 auto-exposure readback: enabled for CS 0xfb6421ce (48B output; "
+                      "BB_READBACK_SMALL_BUFFERS=0 to disable)");
+        }
+        return is_mlb17;
+    }();
+    const bool targeted_mlb17 = !enabled && mlb17_exposure && stage.pgm_hash == Mlb17AutoExposureHash;
+    if (!enabled && !targeted_mlb17) {
         return;
     }
     for (const auto& desc : stage.buffers) {
@@ -2253,7 +2272,16 @@ void Rasterizer::NoteSmallWrittenBuffers(const Shader::Info& stage) {
         }
         const auto sharp = desc.GetSharp(stage);
         const u32 size = sharp.GetSize();
-        if (!sharp.base_address || size == 0 || size > 64) {
+        if (!sharp.base_address) {
+            continue;
+        }
+        if (targeted_mlb17) {
+            // Only read back the persistent 48-byte auto-exposure buffer (slot 2),
+            // skipping the 32-byte transient ring scratch counter (slot 1).
+            if (size != Mlb17AutoExposureSize) {
+                continue;
+            }
+        } else if (size == 0 || size > 64) {
             continue;
         }
         std::scoped_lock lk{small_written_mutex};
