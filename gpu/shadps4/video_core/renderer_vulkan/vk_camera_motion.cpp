@@ -226,33 +226,48 @@ void CameraMotion::OnViewProjection(const float* m, bool y_up) {
     if (!vp_mode || vp_frame.valid) {
         return; // the first one of a frame is the main camera
     }
-    // Column-major: element (row r, column c) at m[c * 4 + r].
-    std::array<double, 16> rows{};
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            rows[r * 4 + c] = m[c * 4 + r];
-        }
-    }
-    const auto norm3 = [&](int r) {
-        return std::sqrt(rows[r * 4] * rows[r * 4] + rows[r * 4 + 1] * rows[r * 4 + 1] +
-                         rows[r * 4 + 2] * rows[r * 4 + 2]);
-    };
-    // A perspective camera: row w is the unit view direction (w = view depth), and rows x and y
-    // scale by the aspect (|x| / |y| = height / width of the game's size).
-    const double nx = norm3(0), ny = norm3(1), nw = norm3(3);
     const auto& native = SceneResolution::Native();
     const double aspect = double(native.height) / native.width;
-    if (!std::isfinite(nx + ny + nw) || std::abs(nw - 1.0) > 1e-3 || ny < 0.1 ||
-        std::abs(nx / ny / aspect - 1.0) > 0.02) {
-        return;
-    }
-    // Row z = a row w + b (depth = a + b / w): a D3D projection, near -b/a, far b/(1-a).
-    const double a = rows[8] * rows[12] + rows[9] * rows[13] + rows[10] * rows[14];
-    const double b = rows[11] - a * rows[15];
-    const double residual = std::abs(rows[8] - a * rows[12]) + std::abs(rows[9] - a * rows[13]) +
-                            std::abs(rows[10] - a * rows[14]);
-    if (residual > 1e-3 * std::abs(a) || a == 0.0 || b >= 0.0) {
-        return;
+    const auto try_layout = [&](bool row_major, std::array<double, 16>& rows,
+                                double& out_nx, double& out_ny, double& out_a, double& out_b) {
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                rows[r * 4 + c] = row_major ? m[r * 4 + c] : m[c * 4 + r];
+            }
+        }
+        const auto norm3 = [&](int r) {
+            return std::sqrt(rows[r * 4] * rows[r * 4] + rows[r * 4 + 1] * rows[r * 4 + 1] +
+                             rows[r * 4 + 2] * rows[r * 4 + 2]);
+        };
+        // A perspective camera: row w is the unit view direction (w = view depth), and rows x and y
+        // scale by the aspect (|x| / |y| = height / width of the game's size).
+        const double nx = norm3(0), ny = norm3(1), nw = norm3(3);
+        if (!std::isfinite(nx + ny + nw) || std::abs(nw - 1.0) > 1e-3 || ny < 0.1 ||
+            std::abs(nx / ny / aspect - 1.0) > 0.02) {
+            return false;
+        }
+        // Row z = a row w + b (depth = a + b / w): a D3D projection, near -b/a, far b/(1-a).
+        const double a = rows[8] * rows[12] + rows[9] * rows[13] + rows[10] * rows[14];
+        const double b = rows[11] - a * rows[15];
+        const double residual = std::abs(rows[8] - a * rows[12]) + std::abs(rows[9] - a * rows[13]) +
+                                std::abs(rows[10] - a * rows[14]);
+        if (residual > 1e-3 * std::abs(a) || a == 0.0 || b >= 0.0) {
+            return false;
+        }
+        out_nx = nx;
+        out_ny = ny;
+        out_a = a;
+        out_b = b;
+        return true;
+    };
+    std::array<double, 16> rows{};
+    double nx = 0.0, ny = 0.0, a = 0.0, b = 0.0;
+    bool row_major = false;
+    if (!try_layout(false, rows, nx, ny, a, b)) {
+        row_major = true;
+        if (!try_layout(true, rows, nx, ny, a, b)) {
+            return;
+        }
     }
     vp_frame.rows = rows;
     vp_frame.valid = true;
@@ -261,9 +276,10 @@ void CameraMotion::OnViewProjection(const float* m, bool y_up) {
     static bool reported = false;
     if (!reported) {
         reported = true;
-        std::printf("Camera motion: view-projection camera found (y scale %.3f, near %.2f, far "
+        std::printf("Camera motion: view-projection camera found (%s, y scale %.3f, near %.2f, far "
                     "%.1f, clip y %s)\n",
-                    ny, -b / a, vp_far, y_up ? "up" : "down");
+                    row_major ? "row-major" : "col-major", ny, -b / a, vp_far,
+                    y_up ? "up" : "down");
     }
     // BB_CAMERA_LOG=1: each frame's camera (y scale, view direction row, last frame's known).
     static const bool camera_log = std::getenv("BB_CAMERA_LOG") != nullptr;

@@ -42,6 +42,8 @@ private:
     bool text_requested{}, text_active{};
     int text_state{};
     std::string text, text_prompt, base_title;
+    bool applied_fullscreen{false};
+    u32 applied_res_gen{0};
     void UpdateTextTitle();
     SDL_Window* window{};
     WindowSystemInfo window_info{};

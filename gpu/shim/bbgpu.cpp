@@ -55,8 +55,10 @@ void runtime_memory_set_gpu_hooks(RuntimeGpuRange map, RuntimeGpuRange unmap, Ru
 Frontend::WindowSDL* g_window = nullptr;
 
 namespace Libraries::GnmDriver { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+#ifndef BBGPU_GPU_ONLY
 namespace Libraries::AvPlayer { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 namespace Libraries::Videodec2 { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
+#endif
 namespace Libraries::VideoOut { void RegisterLib(Core::Loader::SymbolsResolver* sym); }
 namespace Libraries::Kernel { void RegisterEventQueue(Core::Loader::SymbolsResolver* sym); }
 
@@ -68,6 +70,29 @@ struct Symbol {
 std::vector<Symbol> g_symbols;
 u32 g_sdk_version;
 } // namespace
+
+#if defined(BBGPU_BUILD_DLL) && defined(_WIN32)
+#define BBGPU_API extern "C" __declspec(dllexport)
+#else
+#define BBGPU_API extern "C"
+#endif
+
+#ifdef BBGPU_BUILD_DLL
+namespace BbGpuBridgeInternal {
+bool GetSymbolAt(unsigned index, const char** out_nid, const char** out_lib,
+                 const char** out_mod, uintptr_t* out_addr) {
+    if (index >= g_symbols.size()) return false;
+    const auto& s = g_symbols[index];
+    if (out_nid) *out_nid = s.nid.c_str();
+    if (out_lib) *out_lib = s.library.c_str();
+    if (out_mod) *out_mod = s.module.c_str();
+    if (out_addr) *out_addr = static_cast<uintptr_t>(s.address);
+    return true;
+}
+bool TryRecoverSpeculativeFault(void* ucontext);
+void InvokeWindowClose();
+} // namespace BbGpuBridgeInternal
+#endif
 
 namespace Core::Loader {
 void SymbolsResolver::AddSymbol(const char* nid, const char* library, const char* module, SymbolType,
@@ -213,7 +238,7 @@ static void StartProfileWriter() {
 }
 #endif
 
-extern "C" int bbgpu_init(const BbGpuConfig* config) {
+BBGPU_API int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
     // show23-gfx: the Show 23 graphics fixes follow the title id (before the device exists).
     Show23Gfx::Configure(config->serial);
@@ -229,14 +254,18 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
     Core::Emulator::FillElfInfo(*config);
     const std::string title = config->title ? config->title : "Bloodborne";
     s32 width = config->width, height = config->height;
-    // bbport: BB_WINDOW_SIZE=WxH: the window's size (the game's frame is scaled to it, with
-    // FSR 1 when BB_FSR1=1). Fullscreen uses the desktop's size.
+    // bbport: BB_WINDOW_SIZE=WxH overrides the window's size; otherwise follow saved output_res.
     if (const char* size = std::getenv("BB_WINDOW_SIZE")) {
         int w = 0, h = 0;
         if (std::sscanf(size, "%dx%d", &w, &h) == 2 && w >= 640 && h >= 360 && w <= 7680 && h <= 4320) {
             width = w;
             height = h;
         }
+    } else {
+        const int out_idx = std::clamp(BbSettings::Get().output_res.load(), 0,
+                                       BbSettings::OutputCount - 1);
+        width = BbSettings::OutputWidths[out_idx];
+        height = BbSettings::OutputHeights[out_idx];
     }
     g_window_thread = std::thread([title, width, height] {
         Common::SetCurrentThreadName("bb:window");
@@ -253,7 +282,11 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
         std::printf("Window closed (close button, Alt+F4 or system quit request)\n");
         std::fflush(stdout);
         Vulkan::FlushPipelineCacheForExit();
+#ifdef BBGPU_BUILD_DLL
+        BbGpuBridgeInternal::InvokeWindowClose();
+#else
         std::_Exit(0);
+#endif
     });
     g_window_thread.detach();
     {
@@ -268,17 +301,21 @@ extern "C" int bbgpu_init(const BbGpuConfig* config) {
 }
 
 namespace Libraries::Kernel { void StartKernelService(); }
+#ifndef BBGPU_GPU_ONLY
 extern "C" void bbnet_register(void); // bbnet/bbnet_glue.cpp: network and PSN (co-op)
-extern "C" void bbgpu_register_kernel(void) {
+#endif
+BBGPU_API void bbgpu_register_kernel(void) {
     Libraries::Kernel::StartKernelService();
     Core::Loader::SymbolsResolver resolver;
     Libraries::Kernel::RegisterEventQueue(&resolver);
+#ifndef BBGPU_GPU_ONLY
     Libraries::AvPlayer::RegisterLib(&resolver);
     Libraries::Videodec2::RegisterLib(&resolver);
     bbnet_register();
+#endif
 }
 
-extern "C" uintptr_t bbgpu_resolve(const char* scoped_nid) {
+BBGPU_API uintptr_t bbgpu_resolve(const char* scoped_nid) {
     const char* hash = std::strchr(scoped_nid, '#');
     const size_t length = hash ? size_t(hash - scoped_nid) : std::strlen(scoped_nid);
     for (const auto& symbol : g_symbols) {
@@ -289,7 +326,7 @@ extern "C" uintptr_t bbgpu_resolve(const char* scoped_nid) {
     return 0;
 }
 
-extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
+BBGPU_API int bbgpu_handle_fault(void* ucontext, void* address) {
     // bbport diagnosis: BB_FAULT_TIMES=1 — how long handled faults stop the faulting thread,
     // as a histogram every 5 s.
     static const bool fault_times = [] {
@@ -297,7 +334,15 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
         return env && env[0] == '1';
     }();
     if (!fault_times) {
-        return Core::Signals::Instance()->DispatchAccessViolation(ucontext, address) ? 1 : 0;
+        if (Core::Signals::Instance()->DispatchAccessViolation(ucontext, address)) {
+            return 1;
+        }
+#ifdef BBGPU_BUILD_DLL
+        if (BbGpuBridgeInternal::TryRecoverSpeculativeFault(ucontext)) {
+            return 1;
+        }
+#endif
+        return 0;
     }
     const auto start = std::chrono::steady_clock::now();
     const bool handled = Core::Signals::Instance()->DispatchAccessViolation(ucontext, address);
@@ -330,7 +375,7 @@ extern "C" int bbgpu_handle_fault(void* ucontext, void* address) {
     return handled ? 1 : 0;
 }
 
-extern "C" unsigned bbgpu_symbol_count(void) {
+BBGPU_API unsigned bbgpu_symbol_count(void) {
     return unsigned(g_symbols.size());
 }
 
@@ -385,11 +430,11 @@ u32 ConsumeWithOverlaysScreenshotRequests() { return 0; }
 ScreenshotRequests ConsumeScreenshotRequests() { return {}; }
 } // namespace VideoCore
 
-extern "C" void bbgpu_prompts_controller(int device) {
+BBGPU_API void bbgpu_prompts_controller(int device) {
     VideoCore::ButtonPrompts::SetDevice(device);
 }
 
-extern "C" void bbgpu_trophy_notify(int grade, const char* game, const char* name, const void* png,
+BBGPU_API void bbgpu_trophy_notify(int grade, const char* game, const char* name, const void* png,
                                     uint64_t png_size) {
     const auto* bytes = static_cast<const unsigned char*>(png);
     BbOverlay::NotifyTrophy(grade, game ? game : "", name ? name : "",
@@ -397,17 +442,17 @@ extern "C" void bbgpu_trophy_notify(int grade, const char* game, const char* nam
                                               : std::vector<unsigned char>());
 }
 
-extern "C" int bbgpu_overlay_captures_input(void) {
+BBGPU_API int bbgpu_overlay_captures_input(void) {
     return BbOverlay::CapturesInput() ? 1 : 0;
 }
 
-extern "C" int bbgpu_text_input_begin(const char* initial, const char* prompt) {
+BBGPU_API int bbgpu_text_input_begin(const char* initial, const char* prompt) {
     if (!g_window) return 0;
     g_window->BeginTextInput(initial ? initial : "", prompt ? prompt : "Text");
     return 1;
 }
 
-extern "C" int bbgpu_text_input_poll(char* out, uint64_t size) {
+BBGPU_API int bbgpu_text_input_poll(char* out, uint64_t size) {
     if (!g_window) return 2;
     std::string text;
     const int state = g_window->PollTextInput(text);

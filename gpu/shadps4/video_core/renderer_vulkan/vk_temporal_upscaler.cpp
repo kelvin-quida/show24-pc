@@ -427,17 +427,23 @@ bool TemporalUpscaler::OnFrameStart() {
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
     if (!scaled_session) {
         // BB_RENDER_SCALE (spatial FSR 1, SceneTargets::UpscaleColors) wins over the presets.
+        const bool preset_active = active || upscaler == BbSettings::UpscalerFsr1;
+        const SceneResolution::Size preset_base = camera_motion.ViewProjectionMode()
+                                                      ? SceneResolution::Size{}
+                                                      : SceneResolution::Size{target_width,
+                                                                              target_height};
         scene_targets.SetSize(SceneResolution::SpatialScaling()
                                   ? SceneResolution::SpatialSize()
-                              : active && preset ? SceneResolution::ForPreset(
-                                                         preset, {target_width, target_height})
-                                                   : SceneResolution::Size{});
+                              : preset_active && preset
+                                  ? SceneResolution::ForPreset(preset, preset_base)
+                                  : SceneResolution::Size{});
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
         // Native AA (the only mode of this game) runs at the game's size on the HDR scene color:
         // make the FSR 3 context for it now, behind the menus, instead of at the first 3D scene.
         if (!precreate_started && enabled && !std::getenv("BB_NO_PRECREATE")) {
-            StartContextPrecreate(render_width, render_height, render_width, render_height, true,
+            StartContextPrecreate(render_width, render_height, SceneResolution::Native().width,
+                                  SceneResolution::Native().height, true,
                                   upscaler == BbSettings::UpscalerFsr3);
         }
     }
@@ -450,6 +456,8 @@ bool TemporalUpscaler::OnFrameStart() {
     applied_upscaler = upscaler;
     last_active = active;
     last_jitter = jitter_on;
+    BbSettings::Get().temporal_active_last_frame.store(dispatched_last_frame,
+                                                       std::memory_order_relaxed);
     dispatched_last_frame = false;
 
     // The display pass of an upscaled frame reads the upscaled UI image.
@@ -698,9 +706,12 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
                    vk::ImageUsageFlagBits::eTransferSrc);
     make_image(reactive_image, reactive_view, vk::Format::eR8Unorm,
                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+    reactive_layout_general = false;
     // MSAA scene depth (MLB) resolved to one sample (sample 0), at the render size.
     make_image(depth_resolved_image, depth_resolved_view, vk::Format::eR32Sfloat,
                vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled);
+    depth_resolved_width = w;
+    depth_resolved_height = h;
     for (u32 i = 0; i < taa_history.size(); ++i) {
         taa_history_views[i].reset();
         taa_history[i] = VideoCore::UniqueImage{};
@@ -1067,7 +1078,8 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     const u32 w = reduced ? scene_targets.Size().width : scene[0];
     const u32 h = reduced ? scene_targets.Size().height : scene[1];
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
-        !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc)) {
+        !(color.usage_flags & vk::ImageUsageFlagBits::eTransferSrc) ||
+        color.backing->num_samples > 1) {
         return;
     }
     if (!EnsureResources(w, h, Scaled() ? target_width : ow,
@@ -1223,6 +1235,7 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
     });
+    reactive_layout_general = true;
     return true;
 }
 
@@ -1263,20 +1276,13 @@ void TemporalUpscaler::Run() {
     auto depth_format = depth.info.pixel_format;
     vk::ImageAspectFlags depth_aspect = vk::ImageAspectFlagBits::eDepth;
     vk::ImageUsageFlags depth_usage = depth.usage_flags;
-    const bool depth_multisampled = !reduced && depth.backing->num_samples > 1;
-    const auto depth_view =
-        CachedView(depth, depth_format, vk::ImageAspectFlagBits::eDepth);
+    const bool depth_multisampled = depth.backing->num_samples > 1;
     const auto color_view =
         CachedView(color, vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor);
 
     scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.FlushBarriers();
     vk::Image input_color = color.GetImage(), input_depth = depth.GetImage();
-    vk::ImageView input_color_view = color_view, input_depth_view = depth_view;
+    vk::ImageView input_color_view = color_view, input_depth_view{};
     if (reduced) {
         VideoCore::ImageViewInfo ci;
         ci.format = color.info.pixel_format;
@@ -1287,6 +1293,13 @@ void TemporalUpscaler::Run() {
         input_depth = d.image;
         input_color_view = c.view;
         input_depth_view = d.view;
+    } else {
+        input_depth_view = CachedView(depth, depth_format, vk::ImageAspectFlagBits::eDepth);
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
     }
     const auto cmdbuf = scheduler.CommandBuffer();
 
@@ -1472,6 +1485,13 @@ void TemporalUpscaler::Run() {
             ExtraSharpen(cmdbuf, vk::Image(output_image), false, ow, oh);
         }
         // The result replaces the scene color's RGB (its alpha carries data for the post).
+        if (!reactive_layout_general) {
+            own_barrier(vk::Image(reactive_image), vk::ImageLayout::eUndefined, all,
+                        vk::AccessFlagBits2::eNone, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+            reactive_layout_general = true;
+        }
         own_barrier(vk::Image(output_image), vk::ImageLayout::eGeneral, all, rw,
                     vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
@@ -1530,19 +1550,108 @@ void TemporalUpscaler::Run() {
     }
 }
 
+void TemporalUpscaler::EnsureDepthResolve(u32 w, u32 h) {
+    CreatePipelines();
+    if (depth_resolved_image && depth_resolved_width == w && depth_resolved_height == h) {
+        return;
+    }
+    if (depth_resolved_image) {
+        scheduler.WaitSubmitted();
+    }
+    depth_resolved_view.reset();
+    depth_resolved_image = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
+    depth_resolved_image.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR32Sfloat,
+        .extent = {w, h, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    depth_resolved_view = Check(instance.GetDevice().createImageViewUnique({
+        .image = vk::Image(depth_resolved_image),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR32Sfloat,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+    depth_resolved_width = w;
+    depth_resolved_height = h;
+}
+
 void TemporalUpscaler::CaptureFrameGen() {
     if (!camera_motion.Depth()) {
         return;
     }
     auto& depth = texture_cache.GetImage(camera_motion.Depth());
-    const auto depth_view =
-        CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
     scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.FlushBarriers();
+    const bool reduced = !scaled_session && scene_targets.Reduced() &&
+                         scene_targets.Tracks(depth.image_uid) &&
+                         scene_targets.EligibleScene(depth);
+    u32 w = depth.info.size.width, h = depth.info.size.height;
+    vk::ImageView raw_depth_view{};
+    if (reduced) {
+        VideoCore::ImageViewInfo ci;
+        ci.format = depth.info.pixel_format;
+        raw_depth_view = scene_targets.Read(camera_motion.Depth(), ci).view;
+        w = scene_targets.Size().width;
+        h = scene_targets.Size().height;
+    } else {
+        raw_depth_view =
+            CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
+    vk::ImageView depth_view = raw_depth_view;
+    if (depth.backing->num_samples > 1) {
+        EnsureDepthResolve(w, h);
+        const auto cmdbuf = scheduler.CommandBuffer();
+        const vk::ImageMemoryBarrier2 to_write{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(depth_resolved_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_write});
+        const vk::DescriptorImageInfo ms_info{.imageView = raw_depth_view,
+                                              .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::DescriptorImageInfo out_info{.imageView = *depth_resolved_view,
+                                               .imageLayout = vk::ImageLayout::eGeneral};
+        const std::array<vk::WriteDescriptorSet, 2> writes = {{
+            {.dstBinding = 0,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eSampledImage,
+             .pImageInfo = &ms_info},
+            {.dstBinding = 1,
+             .descriptorCount = 1,
+             .descriptorType = vk::DescriptorType::eStorageImage,
+             .pImageInfo = &out_info},
+        }};
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *depth_resolve_pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+                                    *depth_resolve_pipeline_layout, 0, writes);
+        cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        const vk::ImageMemoryBarrier2 to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = vk::Image(depth_resolved_image),
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+        depth_view = *depth_resolved_view;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
-    const u32 w = depth.info.size.width, h = depth.info.size.height;
     // The same motion vectors the upscaler computes: camera motion, previous minus current.
     if (const vk::ImageView motion = frame_generator->BeginCapture(cmdbuf, depth_view, w, h)) {
         camera_motion.RecordVelocity(cmdbuf, depth_view, motion, w, h);
@@ -1554,14 +1663,15 @@ void TemporalUpscaler::CaptureFrameGen() {
 }
 
 void TemporalUpscaler::OnFrameGenPass(u64 ps_hash) {
-    if (!frame_gen_ps || u32(ps_hash) != frame_gen_ps || frame_gen_captured ||
-        !frame_generator || !frame_generator->Wanted()) {
+    const bool matched = frame_gen_ps ? (u32(ps_hash) == frame_gen_ps)
+                                      : camera_motion.ViewProjectionMode();
+    if (!matched || frame_gen_captured || !frame_generator || !frame_generator->Wanted()) {
         return;
     }
     frame_gen_captured = true;
     if (!camera_motion.Depth()) {
         static int reported = 0;
-        if (reported++ < 3) {
+        if (reported++ < 3 && frame_gen_ps) {
             std::printf("Frame generation: no scene depth before pixel shader %08x\n",
                         frame_gen_ps);
         }
@@ -1643,6 +1753,9 @@ float TemporalUpscaler::SceneMipBias() const {
 }
 
 bool TemporalUpscaler::Scaled() const {
+    if (camera_motion.ViewProjectionMode()) {
+        return false;
+    }
     return scaled_session || target_width != 1920 || target_height != 1080;
 }
 

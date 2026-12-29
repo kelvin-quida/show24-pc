@@ -214,11 +214,22 @@ void Swapchain::FindPresentMode() {
 
     if (std::ranges::find(modes, present_mode) == modes.cend()) {
         // FIFO is guaranteed to be supported by the Vulkan spec.
-        constexpr auto fallback = vk::PresentModeKHR::eFifo;
+        auto fallback = vk::PresentModeKHR::eFifo;
+        if (present_mode == vk::PresentModeKHR::eImmediate) {
+            for (const auto cand : {vk::PresentModeKHR::eMailbox,
+                                    vk::PresentModeKHR::eFifoRelaxed,
+                                    vk::PresentModeKHR::eFifo}) {
+                if (std::ranges::find(modes, cand) != modes.cend()) {
+                    fallback = cand;
+                    break;
+                }
+            }
+        }
         LOG_WARNING(Render, "Requested present mode {} is not supported, falling back to {}.",
                     vk::to_string(present_mode), vk::to_string(fallback));
         present_mode = fallback;
     }
+    std::printf("Swapchain: present mode %s\n", vk::to_string(present_mode).c_str());
 }
 
 void Swapchain::SetSurfaceProperties() {

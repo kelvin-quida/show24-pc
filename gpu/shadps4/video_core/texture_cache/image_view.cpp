@@ -159,6 +159,24 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
             std::clamp(range.extent.layers, 1u, image_layers - range.base.layer);
     }
 
+    if (image.bc6_mip0_corrupt && !info.is_storage && range.base.level == 0 && image_levels >= 2) {
+        if (range.extent.levels >= 2 && instance.IsImageViewMinLodSupported()) {
+            info.min_lod = std::max(info.min_lod, 256u);
+        } else {
+            range.base.level = 1;
+            if (range.extent.levels > 1) {
+                range.extent.levels -= 1;
+            }
+        }
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 32) {
+            std::printf("Texture cache: BC6H %ux%u at 0x%llx has corrupt mip 0 blocks; clamping "
+                        "view to mip 1+\n",
+                        image.info.size.width, image.info.size.height,
+                        static_cast<unsigned long long>(image.info.guest_address));
+        }
+    }
+
     vk::ImageViewUsageCreateInfo usage_ci{.usage = image.usage_flags};
     if (!info.is_storage) {
         usage_ci.usage &= ~vk::ImageUsageFlagBits::eStorage;

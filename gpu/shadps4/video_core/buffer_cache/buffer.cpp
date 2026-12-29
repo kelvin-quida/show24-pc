@@ -177,18 +177,38 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
             result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &alloc_ci, &unsafe_buffer,
                                      &allocation, out_alloc_info);
         }
-        if (result != VK_SUCCESS && !Vulkan::Vram::Legacy()) {
+        if (result != VK_SUCCESS) {
             // bbport: the card is full (driver budget): the buffer goes to system memory.
             Vulkan::Vram::failed_allocs.fetch_add(1, std::memory_order_relaxed);
-            VmaAllocationCreateInfo host_ci = alloc_ci;
-            host_ci.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
-            host_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            Vulkan::Vram::urgent.store(true, std::memory_order_relaxed);
+            unsafe_buffer = VK_NULL_HANDLE;
             allocation = nullptr;
+            VmaAllocationCreateInfo host_ci = alloc_ci;
+            host_ci.flags &= ~(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                               VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
+            host_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
             result = vmaCreateBuffer(allocator, &buffer_ci_unsafe, &host_ci, &unsafe_buffer,
                                      &allocation, out_alloc_info);
             if (result == VK_SUCCESS) {
                 Vulkan::Vram::host_fallbacks.fetch_add(1, std::memory_order_relaxed);
             }
+        }
+        if (result != VK_SUCCESS) {
+            const auto tname = BufferTypeName(mem_type);
+            std::fprintf(stderr,
+                         "[VRAM OOM] buffer create failed: result=%s size=%llu type=%.*s bda=%d "
+                         "vram_buf=%lluMiB vram_img=%lluMiB vram_arena=%lluMiB "
+                         "failed=%llu host_fb=%llu\n",
+                         vk::to_string(vk::Result{result}).c_str(),
+                         static_cast<unsigned long long>(buffer_ci.size),
+                         static_cast<int>(tname.size()), tname.data(),
+                         with_bda ? 1 : 0,
+                         static_cast<unsigned long long>(Vulkan::Vram::buffer_bytes.load() >> 20),
+                         static_cast<unsigned long long>(Vulkan::Vram::image_bytes.load() >> 20),
+                         static_cast<unsigned long long>(Vulkan::Vram::arena_bytes.load() >> 20),
+                         static_cast<unsigned long long>(Vulkan::Vram::failed_allocs.load()),
+                         static_cast<unsigned long long>(Vulkan::Vram::host_fallbacks.load()));
+            std::fflush(stderr);
         }
         ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
                    vk::to_string(vk::Result{result}));

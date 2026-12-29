@@ -31,8 +31,8 @@ static constexpr u32 ShaderBinaryVersion = 16u; // 13: table images; 14: same-of
 static constexpr u32 ShaderMetaVersion = 8u; // bbport: InfoPersistent::cs_split_eligible
 static constexpr u32 PipelineKeyVersion = 6u; // bbport: Info layout (cs_split_eligible)
 static constexpr u32 BinaryVersionFor(u64 hash) {
-    return hash == Shader::CubeProbeReductionHash ? (ShaderBinaryVersion | 0x80000000u)
-                                                  : ShaderBinaryVersion;
+    return Shader::IsCubeProbeReduction(hash) ? (ShaderBinaryVersion | 0xC0000000u)
+                                              : ShaderBinaryVersion;
 }
 /// show23-gfx: Show 23 shaders whose SPIR-V a graphics fix changes carry a flag in their binary
 /// version, so the ones cached before the fix (or with it switched off since) are compiled again

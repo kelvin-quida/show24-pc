@@ -835,7 +835,7 @@ void Instance::CreateAllocator() {
     if (const u64 test_limit = Vram::TestLimit()) {
         local_heap = std::min(local_heap, test_limit);
     }
-    const bool small_card = !IsIntegrated() && !Vram::Legacy() && local_heap <= 6_GB;
+    const bool small_card = !IsIntegrated() && !Vram::Legacy() && local_heap <= 8_GB;
     const VmaAllocatorCreateInfo allocator_info = {
         // bbport: with VK_EXT_memory_budget VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT (images,
         // buffers) compares with the driver's budget, which counts the buffer arenas and the

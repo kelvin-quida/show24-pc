@@ -16,6 +16,7 @@
 
 #include <SDL3/SDL.h>
 #include "bbport_settings.h"
+#include "common/elf_info.h"
 #include <miniz.h>
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -216,17 +217,20 @@ void Menu() {
                             ImGuiCond_Appearing);
     ImGui::SetNextWindowSize(ImVec2(620.0f * base_scale, 0.0f), ImGuiCond_Appearing);
     bool keep_open = true;
-    if (!ImGui::Begin("MLB The Show 24 — settings  (Insert / L3+R3)", &keep_open,
-                      ImGuiWindowFlags_NoCollapse)) {
+    const bool is_mlb17 = Common::ElfInfo::Instance().GameSerial() == "CUSA06387";
+    const char* window_title = is_mlb17 ? "MLB The Show 17 — settings  (Insert / L3+R3)"
+                                        : "MLB The Show 24 — settings  (Insert / L3+R3)";
+    if (!ImGui::Begin(window_title, &keep_open, ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         return;
     }
     ImGui::Text("%.0f FPS  (%.1f ms)", frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f,
                 frame_ms_avg);
 
-    ImGui::SeparatorText("Temporal upscaler");
+    ImGui::SeparatorText("Upscaler");
     static const char* upscalers[] = {"Off", "FSR 3.1", "FSR 4 (INT8)", "FSR 4.1.1 (INT8)",
-                                     "TAA (native anti-aliasing)", "DLSS (NVIDIA RTX)", "XeSS (Intel)"};
+                                     "TAA (native anti-aliasing)", "DLSS (NVIDIA RTX)",
+                                     "XeSS (Intel)", "FSR 1 (Spatial)"};
     int upscaler = s.upscaler;
     if (ImGui::BeginCombo("Upscaler", upscalers[upscaler])) {
         for (int i = 0; i < BbSettings::UpscalerCount; ++i) {
@@ -275,6 +279,8 @@ void Menu() {
              "when to discard previous frames. Changes apply immediately, without a restart.");
     }
     const bool upscaler_on = s.upscaler != BbSettings::UpscalerOff;
+    const bool is_fsr1 = s.upscaler == BbSettings::UpscalerFsr1;
+    const bool temporal_on = upscaler_on && !is_fsr1;
     const bool taa = s.upscaler == BbSettings::UpscalerTaa;
     ImGui::BeginDisabled(!upscaler_on);
     ImGui::BeginDisabled(taa);
@@ -283,14 +289,16 @@ void Menu() {
     std::snprintf(preset_label, sizeof(preset_label), "%s (x%.1f)", BbSettings::PresetName(preset),
                   BbSettings::PresetScale(preset));
     if (ImGui::BeginCombo("Preset", preset_label)) {
+        const int output = s.output_res;
+        const int base_w = is_mlb17 ? 1920 : BbSettings::OutputWidths[output];
+        const int base_h = is_mlb17 ? 1080 : BbSettings::OutputHeights[output];
         for (int i = 0; i < BbSettings::PresetCount; ++i) {
             char label[64];
             const float scale = BbSettings::PresetScale(i);
-            const int output = s.output_res;
             std::snprintf(label, sizeof(label), "%s (x%.1f, render %dx%d)",
                           BbSettings::PresetName(i), scale,
-                          int(std::lround(BbSettings::OutputWidths[output] / scale / 2) * 2),
-                          int(std::lround(BbSettings::OutputHeights[output] / scale / 2) * 2));
+                          int(std::lround(base_w / scale / 2) * 2),
+                          int(std::lround(base_h / scale / 2) * 2));
             if (ImGui::Selectable(label, i == preset)) {
                 Store(s.preset, i, true);
             }
@@ -302,8 +310,26 @@ void Menu() {
         ImGui::TextWrapped("TAA anti-aliases the scene at the output resolution, without an FSR model or upscaling. "
                            "The saved FSR preset comes back when FSR is selected.");
     }
-    ImGui::Text("Active scene render: %d x %d", s.active_render_width.load(),
-                s.active_render_height.load());
+    const int shown_out_w = s.presented_width.load() > 0 ? s.presented_width.load()
+                                                         : BbSettings::OutputWidths[s.output_res];
+    const int shown_out_h = s.presented_height.load() > 0 ? s.presented_height.load()
+                                                          : BbSettings::OutputHeights[s.output_res];
+    ImGui::Text("Active scene render: %d x %d  |  Output: %d x %d",
+                s.active_render_width.load(), s.active_render_height.load(),
+                shown_out_w, shown_out_h);
+    {
+        const bool t_ran = s.temporal_active_last_frame.load();
+        const bool p_fsr = s.presenter_fsr_active.load();
+        const bool s_scaled = s.scene_scaled_active.load();
+        const char* status_text = t_ran ? "Active (Temporal)"
+                                : p_fsr ? "Active (FSR 1 Spatial)"
+                                : s_scaled ? "Active (3D Scaled)"
+                                : "Waiting for 3D scene / pass-through";
+        ImVec4 status_col = (t_ran || p_fsr || s_scaled) ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
+                                                         : ImVec4(0.75f, 0.75f, 0.75f, 1.0f);
+        ImGui::TextColored(status_col, "Active now: %s%s", status_text,
+                           (t_ran && s_scaled) ? " [3D scaled]" : "");
+    }
     if (BbSettings::FixedRenderSession()) {
         ImGui::Text("Preset at startup: %s", BbSettings::PresetName(s.startup_preset));
         if (const char* automatic = std::getenv("BB_AUTO_RENDER_RES");
@@ -327,6 +353,7 @@ void Menu() {
     Hint("Up to 1: the upscaler's own sharpening (RCAS). Above 1 an extra RCAS pass is added. "
          "Ctrl+click the slider to type an exact value.");
     ImGui::EndDisabled();
+    ImGui::BeginDisabled(!temporal_on);
     Checkbox("Sub-pixel jitter", s.jitter);
     Hint("Each frame the scene shifts by a fraction of a pixel, and the upscaler gathers more "
          "detail from several frames. Without it you only get history-based smoothing.");
@@ -358,6 +385,7 @@ void Menu() {
          "Blue: the pixel got an exact object vector, not just camera motion. "
          "A moving object with neither blue nor red/green is treated by the upscaler "
          "as still, which causes trails.");
+    ImGui::EndDisabled(); // temporal_on
     ImGui::EndDisabled(); // upscaler off
 
     ImGui::SeparatorText("Frame generation");
@@ -392,6 +420,15 @@ void Menu() {
     if (const char* problem = s.frame_gen_problem.load()) {
         ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.3f, 1.0f), "%s", problem);
     }
+    if (s.frame_gen != BbSettings::FrameGenOff) {
+        if (s.frame_gen_active.load()) {
+            ImGui::TextColored(ImVec4(0.45f, 0.95f, 0.55f, 1.0f), "Status: Active (generating frames)");
+        } else if (s.frame_gen_paused_high_fps.load()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Status: Paused (game above 165 FPS)");
+        } else {
+            ImGui::TextDisabled("Status: Waiting for 3D scene");
+        }
+    }
 
     ImGui::SeparatorText("Output resolution");
     static const char* outputs[] = {"1280 x 720", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
@@ -400,6 +437,7 @@ void Menu() {
         for (int i = 0; i < BbSettings::OutputCount; ++i) {
             if (ImGui::Selectable(outputs[i], i == output)) {
                 Store(s.output_res, i, true);
+                s.output_res_generation.fetch_add(1, std::memory_order_relaxed);
             }
         }
         ImGui::EndCombo();
@@ -408,24 +446,26 @@ void Menu() {
         Hint("Size of the finished frame and the UI. The preset sets the scene size relative to "
              "the output: 4K Performance = 1920x1080. Applies after restarting the game.");
     } else {
-        Hint("The size of the finished frame and UI changes at the next frame boundary. "
-             "The preset sets the scene size relative to the output: 4K Performance = 1920x1080. "
-             "Changing it resets FSR's history and may cause a short pause.");
+        Hint("The size of the finished frame and presenter output changes live (and resizes the "
+             "window when not maximized/fullscreen). Saved to bbport.ini.");
     }
-    static const char* live_modes[] = {"Auto (by GPU)", "Off (faster)", "On"};
-    int live = s.live_resolution + 1;
-    if (ImGui::BeginCombo("Live resolution changes", live_modes[live])) {
-        for (int i = 0; i < 3; ++i) {
-            if (ImGui::Selectable(live_modes[i], i == live)) {
-                Store(s.live_resolution, i - 1, true);
+    Checkbox("Fullscreen (Alt+Enter)", s.fullscreen);
+    if (!is_mlb17) {
+        static const char* live_modes[] = {"Auto (by GPU)", "Off (faster)", "On"};
+        int live = s.live_resolution + 1;
+        if (ImGui::BeginCombo("Live resolution changes", live_modes[live])) {
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::Selectable(live_modes[i], i == live)) {
+                    Store(s.live_resolution, i - 1, true);
+                }
             }
+            ImGui::EndCombo();
         }
-        ImGui::EndCombo();
+        Hint("On: output resolution and preset change without a restart, but the game's post-processing "
+             "stays at 1080p, noticeably slower on the Steam Deck and older GPUs. "
+             "Off: everything renders at the preset's size, changes need a restart. Auto turns "
+             "it on for strong discrete GPUs. Applies after restarting the game.");
     }
-    Hint("On: output resolution and preset change without a restart, but the game's post-processing "
-         "stays at 1080p, noticeably slower on the Steam Deck and older GPUs. "
-         "Off: everything renders at the preset's size, changes need a restart. Auto turns "
-         "it on for strong discrete GPUs. Applies after restarting the game.");
     // No game-effect, cheat or model-detail toggles here: those were Bloodborne patches
     // (scripts/patches.py, patches/Bloodborne.xml), which the Uncharted launch never applies.
     bool restart = s.object_motion != s.startup_object_motion ||
@@ -574,15 +614,21 @@ void FpsCounter() {
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
     const auto& s = BbSettings::Get();
-    ImGui::Text("%.0f FPS  %.1f ms  %s", frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f,
-                frame_ms_avg,
-                s.upscaler == BbSettings::UpscalerFsr3   ? "FSR 3.1"
-                : s.upscaler == BbSettings::UpscalerFsr4 ? "FSR 4"
-                : s.upscaler == BbSettings::UpscalerFsr411 ? "FSR 4.1.1"
-                : s.upscaler == BbSettings::UpscalerTaa ? "TAA"
-                : s.upscaler == BbSettings::UpscalerDlss ? "DLSS"
-                : s.upscaler == BbSettings::UpscalerXess ? "XeSS"
-                                                         : "");
+    const char* upscaler_tag = "";
+    if (s.temporal_active_last_frame.load()) {
+        upscaler_tag = s.upscaler == BbSettings::UpscalerFsr3   ? "FSR 3.1"
+                     : s.upscaler == BbSettings::UpscalerFsr4   ? "FSR 4"
+                     : s.upscaler == BbSettings::UpscalerFsr411 ? "FSR 4.1.1"
+                     : s.upscaler == BbSettings::UpscalerTaa    ? "TAA"
+                     : s.upscaler == BbSettings::UpscalerDlss   ? "DLSS"
+                     : s.upscaler == BbSettings::UpscalerXess   ? "XeSS"
+                                                                : "";
+    } else if (s.presenter_fsr_active.load() || s.scene_scaled_active.load()) {
+        upscaler_tag = "FSR 1";
+    }
+    const char* fg_tag = s.frame_gen_active.load() ? " + FG" : "";
+    ImGui::Text("%.0f FPS  %.1f ms  %s%s", frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f,
+                frame_ms_avg, upscaler_tag, fg_tag);
     ImGui::End();
 }
 

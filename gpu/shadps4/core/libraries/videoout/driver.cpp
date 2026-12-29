@@ -695,12 +695,14 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     // bbport: frame limit (see EmulatorSettings::GetFrameLimit). A request waits in the queue
     // until its slot; slots advance by one period (no drift) but never lag behind by more.
+    const bool unlock_fps = EmulatorSettings.IsUnlockFps();
     const u32 frame_limit = EmulatorSettings.GetFrameLimit();
     const auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)
                                           : std::chrono::nanoseconds(0);
     auto next_flip = std::chrono::steady_clock::now();
-    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS\n",
-                EmulatorSettings.GetVblankFrequency(), frame_limit);
+    std::printf("VideoOut: vblank %u Hz, frame limit %u FPS%s\n",
+                EmulatorSettings.GetVblankFrequency(), frame_limit,
+                unlock_fps ? " (UNLOCKED)" : "");
 
     const auto receive_request = [this] -> Request {
         std::scoped_lock lk{mutex};
@@ -712,9 +714,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return {};
     };
 
-    // bbport: with a frame limit (uncapped presets) a queued flip is presented as soon as it
-    // arrives and its slot allows, between vblanks, instead of on the next vblank tick.
-    const bool immediate_flips = frame_limit != 0;
+    // bbport: with a frame limit (uncapped presets) or unlock_fps, a queued flip is presented
+    // as soon as it arrives and its slot allows, between vblanks, instead of on the next tick.
+    const bool immediate_flips = unlock_fps || (frame_limit != 0);
 
     // bbport: prerecorded movies (Uncharted's cutscenes) show one video frame per vblank of
     // a 60 Hz display and played too fast at 120 Hz. While a movie is being decoded the guest
@@ -736,7 +738,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         // Check if it's time to take a request.
         auto& vblank_status = main_port.vblank_status;
         const auto now = std::chrono::steady_clock::now();
-        const bool movie = fast_vblank && MovieActive(now);
+        const bool movie = !unlock_fps && fast_vblank && MovieActive(now);
         if (movie) {
             if (now + vblank_period / 2 < next_movie_vblank) {
                 timer.End();
@@ -744,8 +746,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             }
             next_movie_vblank = std::max(next_movie_vblank + movie_period, now - movie_period);
         }
-        const bool flip_slot = movie || !frame_limit || now >= next_flip;
-        if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
+        const bool flip_slot = unlock_fps || movie || !frame_limit || now >= next_flip;
+        const bool flip_rate_ok = unlock_fps || (vblank_status.count % (main_port.flip_rate + 1) == 0);
+        if (flip_slot && flip_rate_ok) {
             const auto request = receive_request();
             if (request && frame_limit) {
                 next_flip = std::max(next_flip + frame_period, now - frame_period);
@@ -788,7 +791,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             main_port.vblank_cv.notify_all();
         }
 
-        if (!immediate_flips || main_port.flip_rate != 0 || movie) {
+        if (!immediate_flips || (!unlock_fps && (main_port.flip_rate != 0 || movie))) {
             timer.End();
             continue;
         }
@@ -800,7 +803,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     break; // next vblank
                 }
             }
-            if (std::chrono::steady_clock::now() < next_flip) {
+            if (frame_limit && std::chrono::steady_clock::now() < next_flip) {
                 if (next_flip >= tick_deadline) {
                     break;
                 }
@@ -809,7 +812,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
             const auto now = std::chrono::steady_clock::now();
             const auto request = receive_request();
             if (request) {
-                next_flip = std::max(next_flip + frame_period, now - frame_period);
+                if (frame_limit) {
+                    next_flip = std::max(next_flip + frame_period, now - frame_period);
+                }
                 Flip(request);
                 FRAME_END;
             }

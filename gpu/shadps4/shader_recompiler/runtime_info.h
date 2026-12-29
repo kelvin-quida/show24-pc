@@ -278,9 +278,18 @@ struct HwComputeRuntimeInfo {
 // Show 23's ambient probe writes one LDS record per cube texel, then invocation zero
 // reduces all six faces. Only this known reduction can schedule face zero last.
 inline constexpr u64 CubeProbeReductionHash = 0xe5a9a36c;
+inline constexpr u64 Show20CubeProbeReductionHash = 0xff967f5f548c251full;
+inline constexpr u64 Show17CubeProbeReductionHash = 0xe4e47084ull;
+// MLB 17 ray-traced cubemap shader: 16x16x6 = 1536 threads with NO shared memory and NO barriers.
+inline constexpr u64 Show17CubeGenHash = 0x43221f25ull;
+
+inline constexpr bool IsCubeProbeReduction(u64 hash) {
+    return hash == CubeProbeReductionHash || hash == Show20CubeProbeReductionHash ||
+           hash == Show17CubeProbeReductionHash || hash == Show17CubeGenHash;
+}
 
 inline bool FoldCubeProbe(u64 hash, const HwComputeRuntimeInfo& cs) {
-    return hash == CubeProbeReductionHash && !cs.indirect &&
+    return IsCubeProbeReduction(hash) && !cs.indirect &&
            cs.workgroup_size == std::array<u32, 3>{16, 16, 6};
 }
 

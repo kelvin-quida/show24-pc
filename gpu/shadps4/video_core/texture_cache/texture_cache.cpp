@@ -28,6 +28,45 @@
 
 namespace VideoCore {
 
+namespace {
+bool HasCorruptBc6Mip0(const ImageInfo& info) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BB_BC6_SANITIZE");
+        return !(env && env[0] == '0');
+    }();
+    if (!enabled) {
+        return false;
+    }
+    if ((info.pixel_format != vk::Format::eBc6HUfloatBlock &&
+         info.pixel_format != vk::Format::eBc6HSfloatBlock) ||
+        info.resources.levels < 2 || info.mips_layout.size() < 2) {
+        return false;
+    }
+    const auto& mip0 = info.mips_layout[0];
+    const auto& mip1 = info.mips_layout[1];
+    if (mip0.size < 16 || mip1.size < 16 || mip0.offset + mip0.size > info.guest_size ||
+        mip1.offset + mip1.size > info.guest_size) {
+        return false;
+    }
+    auto* rasterizer = Core::Memory::Instance()->GetRasterizer();
+    if (!rasterizer || !rasterizer->IsMapped(info.guest_address + mip0.offset, mip0.size) ||
+        !rasterizer->IsMapped(info.guest_address + mip1.offset, mip1.size)) {
+        return false;
+    }
+    const auto has_reserved_mode = [](const u8* ptr, u64 size) {
+        for (u64 off = 0; off + 16 <= size; off += 16) {
+            if ((ptr[off] & 0x13u) == 0x13u) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto* mip0_ptr = std::bit_cast<const u8*>(info.guest_address + mip0.offset);
+    const auto* mip1_ptr = std::bit_cast<const u8*>(info.guest_address + mip1.offset);
+    return has_reserved_mode(mip0_ptr, mip0.size) && !has_reserved_mode(mip1_ptr, mip1.size);
+}
+} // namespace
+
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
 
@@ -963,7 +1002,8 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
         UpdateImage(image_id);
     }
     if (memo && !BbToggle::Disabled(BbToggle::TextureViewMemo)) {
-        if (memo->image_id == image_id && memo->backing == image.backing && memo->view_id) {
+        if (memo->image_id == image_id && memo->backing == image.backing &&
+            memo->view_gen == image.view_generation && memo->view_id) {
             return slot_image_views[memo->view_id];
         }
         ImageView& view = image.FindView(desc.view_info);
@@ -971,6 +1011,7 @@ ImageView& TextureCache::FindTexture(ImageId image_id, const ImageDesc& desc, Vi
         const u32 last = image.backing->last_view;
         memo->image_id = image_id;
         memo->backing = image.backing;
+        memo->view_gen = image.view_generation;
         memo->view_id = last < ids.size() && &slot_image_views[ids[last]] == &view ? ids[last]
                                                                                     : ids.back();
         return view;
@@ -1162,6 +1203,25 @@ void TextureCache::RefreshImage(Image& image) {
                         static_cast<unsigned long long>(image.info.guest_size));
         }
         return;
+    }
+    const bool corrupt =
+        False(image.flags & ImageFlagBits::GpuModified) && HasCorruptBc6Mip0(image.info);
+    if (corrupt != image.bc6_mip0_corrupt) {
+        image.bc6_mip0_corrupt = corrupt;
+        ++image.view_generation;
+        ++registry_generation;
+        if (image.backing && !image.backing->image_view_ids.empty()) {
+            std::vector<ImageViewId> stale_views(image.backing->image_view_ids.begin(),
+                                                 image.backing->image_view_ids.end());
+            image.backing->image_view_ids.clear();
+            image.backing->image_view_infos.clear();
+            image.backing->last_view = 0;
+            scheduler.DeferOperation([this, stale_views = std::move(stale_views)] {
+                for (const ImageViewId id : stale_views) {
+                    slot_image_views.erase(id);
+                }
+            });
+        }
     }
     BbStats::Timer timer{BbStats::t_refresh};
 
@@ -1445,7 +1505,7 @@ void TextureCache::GarbageCollectImages() {
         // bbport: images deleted but not yet destroyed (the GPU may still read them) are already
         // gone as far as the decisions below go; counting them evicted more and more.
         const u64 pending =
-            tight_budget ? pending_free_bytes.load(std::memory_order_relaxed) : 0;
+            !Vulkan::Vram::Legacy() ? pending_free_bytes.load(std::memory_order_relaxed) : 0;
         total_used_memory = total_used_memory > pending ? total_used_memory - pending : 0;
         if (tight_budget) {
             // Small cards: marks relative to what everything else (buffer arenas, upscaler,
@@ -1461,10 +1521,6 @@ void TextureCache::GarbageCollectImages() {
             trigger_gc_memory = others + room / 100 * 70;
             pressure_gc_memory = others + room / 100 * 85;
             critical_gc_memory = others + room;
-            if (Vulkan::Vram::urgent.exchange(false, std::memory_order_relaxed)) {
-                // An allocation just went over the budget: this pass is a critical one.
-                urgent_pass = true;
-            }
         }
         // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
         // much more than images (buffers backing guest memory), and the startup budget left
@@ -1484,6 +1540,10 @@ void TextureCache::GarbageCollectImages() {
                 critical_gc_memory = budget / 100 * 95;
             }
         }
+    }
+    if (Vulkan::Vram::urgent.exchange(false, std::memory_order_relaxed)) {
+        // An allocation just went over the budget: this pass is a critical one.
+        urgent_pass = true;
     }
     if (total_used_memory < trigger_gc_memory && !urgent_pass) {
         return;
@@ -1505,10 +1565,11 @@ void TextureCache::GarbageCollectImages() {
             // Pressure widens the set of eviction candidates here (it narrowed it).
             ticks_to_destroy = urgent_pass ? 2 : aggresive ? 4 : pressured ? 8 : 16;
             num_deletions = aggresive ? 80 : pressured ? 40 : 10;
-            if (urgent_pass) {
-                pressured = true;
-                num_deletions = std::max<size_t>(num_deletions, 40);
-            }
+        }
+        if (urgent_pass) {
+            pressured = true;
+            ticks_to_destroy = std::min<u64>(ticks_to_destroy, 4);
+            num_deletions = std::max<size_t>(num_deletions, 80);
         }
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
     };

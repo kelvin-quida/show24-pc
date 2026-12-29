@@ -98,9 +98,10 @@ void UniqueImage::Destroy() {
         vmaDestroyImage(allocator, image, allocation);
         image = vk::Image{};
         allocation = {};
-        Vulkan::Vram::image_bytes.fetch_sub(size_bytes, std::memory_order_relaxed);
+        Vulkan::Vram::image_bytes.fetch_sub(vram_bytes, std::memory_order_relaxed);
         Vulkan::Vram::image_count.fetch_sub(1, std::memory_order_relaxed);
         size_bytes = 0;
+        vram_bytes = 0;
     }
 }
 
@@ -129,14 +130,16 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
         result = vmaCreateImage(allocator, &image_ci_unsafe, &alloc_ci, &unsafe_image, &allocation,
                                 &alloc_info);
     }
-    if (result != VK_SUCCESS && !Vulkan::Vram::Legacy()) {
-        // bbport: over the driver's budget. Evicting from here is not safe (the caller holds the
-        // texture cache and may be walking it): ask the collector to be aggressive at the next
-        // submission and let the driver place the image outside the budget (it pages other
-        // memory out; on a card that really has no room this still fails).
+    if (result != VK_SUCCESS) {
+        // bbport: over the driver's budget or device-local VRAM fragmented/full. Evicting from
+        // here is not safe (the caller holds the texture cache and may be walking it): ask the
+        // collector to be aggressive at the next submission, retry without the budget bit, and if
+        // that still fails fall back to system memory.
         Vulkan::Vram::failed_allocs.fetch_add(1, std::memory_order_relaxed);
         Vulkan::Vram::urgent.store(true, std::memory_order_relaxed);
         if (!Vulkan::Vram::Strict() || Vulkan::Vram::Allows(estimate)) {
+            unsafe_image = VK_NULL_HANDLE;
+            allocation = VK_NULL_HANDLE;
             VmaAllocationCreateInfo relaxed = alloc_ci;
             relaxed.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
             result = vmaCreateImage(allocator, &image_ci_unsafe, &relaxed, &unsafe_image,
@@ -145,12 +148,47 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                 Vulkan::Vram::recovered_allocs.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        if (result != VK_SUCCESS && !Vulkan::Vram::Strict()) {
+            unsafe_image = VK_NULL_HANDLE;
+            allocation = VK_NULL_HANDLE;
+            VmaAllocationCreateInfo host_ci = alloc_ci;
+            host_ci.flags &= ~(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+                               VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
+            host_ci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            result = vmaCreateImage(allocator, &image_ci_unsafe, &host_ci, &unsafe_image,
+                                    &allocation, &alloc_info);
+            if (result == VK_SUCCESS) {
+                Vulkan::Vram::host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (result != VK_SUCCESS) {
+            std::fprintf(stderr,
+                         "[VRAM OOM] image create failed: result=%s %ux%ux%u format=%s "
+                         "samples=%u mips=%u layers=%u usage=%s "
+                         "vram_buf=%lluMiB vram_img=%lluMiB vram_arena=%lluMiB "
+                         "failed=%llu recovered=%llu host_fb=%llu\n",
+                         vk::to_string(vk::Result{result}).c_str(), image_ci.extent.width,
+                         image_ci.extent.height, image_ci.extent.depth,
+                         vk::to_string(image_ci.format).c_str(),
+                         static_cast<unsigned>(image_ci.samples), image_ci.mipLevels,
+                         image_ci.arrayLayers, vk::to_string(image_ci.usage).c_str(),
+                         static_cast<unsigned long long>(Vulkan::Vram::buffer_bytes.load() >> 20),
+                         static_cast<unsigned long long>(Vulkan::Vram::image_bytes.load() >> 20),
+                         static_cast<unsigned long long>(Vulkan::Vram::arena_bytes.load() >> 20),
+                         static_cast<unsigned long long>(Vulkan::Vram::failed_allocs.load()),
+                         static_cast<unsigned long long>(Vulkan::Vram::recovered_allocs.load()),
+                         static_cast<unsigned long long>(Vulkan::Vram::host_fallbacks.load()));
+            std::fflush(stderr);
+        }
     }
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image with error {}",
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
     size_bytes = alloc_info.size;
-    Vulkan::Vram::image_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
+    VkMemoryPropertyFlags placed{};
+    vmaGetAllocationMemoryProperties(allocator, allocation, &placed);
+    vram_bytes = (placed & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? size_bytes : 0;
+    Vulkan::Vram::image_bytes.fetch_add(vram_bytes, std::memory_order_relaxed);
     Vulkan::Vram::image_count.fetch_add(1, std::memory_order_relaxed);
 }
 

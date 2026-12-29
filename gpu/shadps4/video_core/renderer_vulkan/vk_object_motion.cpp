@@ -10,6 +10,7 @@
 #include <vk_mem_alloc.h>
 #include "bbport_settings.h"
 #include "bbport_toggles.h"
+#include "common/elf_info.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -57,6 +58,16 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     // Pipeline selection limits the extra attachment and vertex stores to likely
     // animated draws. A setting or environment override can still disable the path.
+    // MLB The Show 17 (CUSA06387): ObjectMotion's vertex-shader PhysicalStorageBuffer atomics
+    // cause an immediate GPU page fault (Device lost at 0x1bc00000) on AMD RDNA2. Keep it off
+    // unless explicitly forced with BB_OBJECT_MOTION=1.
+    const char* om_env = std::getenv("BB_OBJECT_MOTION");
+    const bool om_forced = om_env && om_env[0] == '1';
+    if (Common::ElfInfo::Instance().GameSerial() == "CUSA06387" && !om_forced) {
+        BbSettings::Get().object_motion = false;
+        std::puts("Object motion: off for MLB 17 (avoids GPU fault 0x1bc00000; BB_OBJECT_MOTION=1 to force)");
+        return;
+    }
     if (!BbSettings::Get().object_motion ||
         BbSettings::Get().upscaler == BbSettings::UpscalerOff) {
         std::puts("Object motion: off (enable in menu or BB_OBJECT_MOTION=1)");

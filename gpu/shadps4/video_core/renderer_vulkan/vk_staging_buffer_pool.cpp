@@ -31,6 +31,9 @@ constexpr u64 LARGE_IDLE_FRAMES = 3000;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
+constexpr size_t MAX_RING_BLOCKS_DEVICE = 8;  // 128 MiB max for DeviceLocal detiling scratch
+constexpr size_t MAX_RING_BLOCKS_HOST = 16;   // 256 MiB max per host staging ring
+constexpr size_t MAX_LARGE_CACHE_ENTRIES = 8;
 
 u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
@@ -42,7 +45,8 @@ u64 RoundAllocationSize(u64 size) {
 StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& scheduler_)
     : instance{instance_}, scheduler{scheduler_} {
     const char* env = std::getenv("BB_STAGING_KEEP_MB");
-    keep_blocks = (env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE;
+    keep_blocks = std::min<u64>((env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE,
+                                MAX_RING_BLOCKS_HOST);
     Ring& ring = rings[u32(MemoryType::HostUncached)];
     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
         auto& block = ring.blocks.emplace_back(Block{
@@ -83,13 +87,30 @@ StagingBufferRef StagingBufferPool::RequestFromRing(Ring& ring, u64 size, u64 al
     }
 
     if (!best) {
-        best = &ring.blocks.emplace_back(Block{
-            .buffer =
-                std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type, BLOCK_SIZE),
-            .last_used_frame = frame,
-        });
-        ring.current = ring.blocks.size() - 1;
-        best_offset = *best->buffer->Reserve(size, alignment, false);
+        const size_t max_blocks =
+            (type == MemoryType::DeviceLocal) ? MAX_RING_BLOCKS_DEVICE : MAX_RING_BLOCKS_HOST;
+        if (ring.blocks.size() < max_blocks) {
+            best = &ring.blocks.emplace_back(Block{
+                .buffer = std::make_unique<VideoCore::StreamBuffer>(instance, scheduler, type,
+                                                                    BLOCK_SIZE),
+                .last_used_frame = frame,
+            });
+            ring.current = ring.blocks.size() - 1;
+            best_offset = *best->buffer->Reserve(size, alignment, false);
+        } else {
+            size_t oldest_idx = 0;
+            u64 oldest_tick = ring.blocks[0].buffer->LastTick();
+            for (size_t i = 1; i < ring.blocks.size(); ++i) {
+                const u64 t = ring.blocks[i].buffer->LastTick();
+                if (t < oldest_tick) {
+                    oldest_tick = t;
+                    oldest_idx = i;
+                }
+            }
+            best = &ring.blocks[oldest_idx];
+            ring.current = oldest_idx;
+            best_offset = *best->buffer->Reserve(size, alignment, true);
+        }
     }
 
     auto& buffer = *best->buffer;
@@ -112,10 +133,17 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
     const u64 max_size = std::max(size + size / 4, RoundAllocationSize(size));
 
     LargeBuffer* best{};
+    LargeBuffer* in_flight{};
     for (LargeBuffer& entry : cache) {
         const u64 entry_size = entry.buffer->SizeBytes();
-        if (entry.held || entry_size < size || entry_size > max_size ||
-            !scheduler.IsFree(entry.tick)) {
+        if (entry.held || entry_size < size || entry_size > max_size) {
+            continue;
+        }
+        if (!scheduler.IsFree(entry.tick)) {
+            if (!in_flight || entry_size < in_flight->buffer->SizeBytes() ||
+                (entry_size == in_flight->buffer->SizeBytes() && entry.tick < in_flight->tick)) {
+                in_flight = &entry;
+            }
             continue;
         }
         if (!best || entry_size < best->buffer->SizeBytes()) {
@@ -123,7 +151,18 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
         }
     }
 
+    if (!best && in_flight &&
+        (type == MemoryType::DeviceLocal || cache.size() >= MAX_LARGE_CACHE_ENTRIES)) {
+        scheduler.Wait(in_flight->tick);
+        best = in_flight;
+    }
+
     if (!best) {
+        if (cache.size() >= MAX_LARGE_CACHE_ENTRIES) {
+            std::erase_if(cache, [this](const LargeBuffer& entry) {
+                return !entry.held && scheduler.IsFree(entry.tick);
+            });
+        }
         best = &cache.emplace_back(LargeBuffer{
             .buffer = std::make_unique<VideoCore::Buffer>(instance, 0, RoundAllocationSize(size),
                                                           type, "StagingBufferPool:Dedicated"),
@@ -162,14 +201,13 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 
 void StagingBufferPool::TickFrame() {
     ++frame;
-    // bbport: the device-local rings (detiling scratch) hold video memory: on a small card idle
-    // blocks go after ~4 s instead of staying (up to 512 MiB) for 30 s.
-    const bool tight = instance.GetTotalMemoryBudget() < 5_GB && !Vram::Legacy();
+    // bbport: the device-local rings (detiling scratch) hold video memory: trim idle
+    // blocks eagerly after ~4 s instead of keeping up to 512 MiB for 30 s.
     for (size_t i = 0; i < rings.size(); ++i) {
-        TrimRing(rings[i], tight && i == u32(MemoryType::DeviceLocal));
+        TrimRing(rings[i], i == u32(MemoryType::DeviceLocal));
     }
     for (size_t i = 0; i < large_caches.size(); ++i) {
-        TrimLarge(large_caches[i], tight && i == u32(MemoryType::DeviceLocal));
+        TrimLarge(large_caches[i], i == u32(MemoryType::DeviceLocal));
     }
     PublishStats();
 }

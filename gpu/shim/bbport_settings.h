@@ -10,7 +10,8 @@
 namespace BbSettings {
 
 enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, UpscalerFsr411 = 3,
-                      UpscalerTaa = 4, UpscalerDlss = 5, UpscalerXess = 6, UpscalerCount };
+                      UpscalerTaa = 4, UpscalerDlss = 5, UpscalerXess = 6, UpscalerFsr1 = 7,
+                      UpscalerCount };
 /// FSR 4 v07 or FSR 4.1.1: the same inputs, settings and placement in the frame.
 inline bool IsFsr4(int upscaler) {
     return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411;
@@ -77,6 +78,15 @@ struct Values {
     std::atomic<bool> effects[EffectCount]{};
     std::atomic<int> model_lod{0}; ///< -2 highest .. 2 lowest, 0 the game's
     std::atomic<int> output_res{OutputDefault}; ///< index into OutputWidths
+    std::atomic<bool> fullscreen{false};
+    std::atomic<unsigned> output_res_generation{0}; ///< incremented on user menu change
+    /// Live telemetry updated by renderer/presenter each frame for accurate overlay readout.
+    std::atomic<bool> temporal_active_last_frame{false};
+    std::atomic<bool> presenter_fsr_active{false};
+    std::atomic<bool> scene_scaled_active{false};
+    std::atomic<bool> frame_gen_active{false};
+    std::atomic<bool> frame_gen_paused_high_fps{false};
+    std::atomic<int> presented_width{0}, presented_height{0};
     /// Live resolution and preset changes (run.sh): 0 off by default (startup patch, fastest
     /// on the Steam Deck and older GPUs), -1 auto (strong discrete GPUs), 1 on. On restart.
     std::atomic<int> live_resolution{0};
@@ -125,6 +135,8 @@ void Save();
 
 /// Render resolution divisor of a preset (1.0 native, 1.5 quality, ...).
 float PresetScale(int preset);
+/// Convert menu sharpness (0.0 gentle .. 2.0 max) to AMD FsrRcasCon attenuation stops.
+float RcasAttenuation(float sharpness);
 const char* PresetName(int preset);
 const char* UpscalerName(int upscaler);
 const char* FrameGenName(int frame_gen);

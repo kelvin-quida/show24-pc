@@ -136,7 +136,12 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         DebugState.is_using_fsr = false;
         return input;
     }
-    if (input_size.width >= output_size.width && input_size.height >= output_size.height) {
+    const bool need_easu =
+        input_size.width < output_size.width || input_size.height < output_size.height;
+    const bool rcas_only = !need_easu && settings.use_rcas &&
+                           input_size.width == output_size.width &&
+                           input_size.height == output_size.height;
+    if (!need_easu && !rcas_only) {
         DebugState.is_using_fsr = false;
         return input;
     }
@@ -172,6 +177,68 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .levelCount = 1,
         .layerCount = 1,
     };
+    FSRConstants consts{};
+    if (rcas_only) {
+        const vk::ImageMemoryBarrier2 to_output{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = img.output_image,
+            .subresourceRange = simple_subresource,
+        };
+        cmdbuf.pipelineBarrier2({
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &to_output,
+        });
+
+        FsrRcasCon(reinterpret_cast<AU1*>(&consts.Const0), settings.rcas_attenuation);
+        consts.Sample[0] = hdr ? 1 : 0;
+
+        std::array<vk::DescriptorImageInfo, 3> img_info{{
+            {
+                .imageView = input,
+                .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            },
+            {
+                .imageView = img.output_image_view.get(),
+                .imageLayout = vk::ImageLayout::eGeneral,
+            },
+            {
+                .sampler = sampler.get(),
+            },
+        }};
+
+        std::array<vk::WriteDescriptorSet, 3> set_writes{{
+            {
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eSampledImage,
+                .pImageInfo = &img_info[0],
+            },
+            {
+                .dstBinding = 1,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageImage,
+                .pImageInfo = &img_info[1],
+            },
+            {
+                .dstBinding = 2,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eSampler,
+                .pImageInfo = &img_info[2],
+            },
+        }};
+
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, rcas_pipeline.get());
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout.get(), 0,
+                                    set_writes);
+        cmdbuf.pushConstants(pipeline_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
+                             sizeof(FSRConstants), &consts);
+        cmdbuf.dispatch(dispatch_x, dispatch_y, 1);
+    } else {
     const std::array enter_barrier{
         vk::ImageMemoryBarrier2{
             .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -189,7 +256,6 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         .pImageMemoryBarriers = enter_barrier.data(),
     });
 
-    FSRConstants consts{};
     FsrEasuCon(reinterpret_cast<AU1*>(&consts.Const0), reinterpret_cast<AU1*>(&consts.Const1),
                reinterpret_cast<AU1*>(&consts.Const2), reinterpret_cast<AU1*>(&consts.Const3),
                static_cast<AF1>(input_size.width), static_cast<AF1>(input_size.height),
@@ -361,6 +427,7 @@ vk::ImageView FsrPass::Render(vk::CommandBuffer cmdbuf, vk::ImageView input,
         cmdbuf.pushConstants(pipeline_layout.get(), vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(FSRConstants), &consts);
         cmdbuf.dispatch(dispatch_x, dispatch_y, 1);
+    }
     }
 
     const std::array return_barrier{

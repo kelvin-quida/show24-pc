@@ -9,6 +9,10 @@
 #include "video_core/host_shaders/depth_resample_frag.h"
 #include "video_core/host_shaders/depth_stencil_resample_frag.h"
 #include "video_core/host_shaders/depth_stencil_bits_frag.h"
+#include "video_core/host_shaders/depth_resample_msaa_frag.h"
+#include "video_core/host_shaders/depth_stencil_resample_msaa_frag.h"
+#include "video_core/host_shaders/depth_stencil_bits_msaa_frag.h"
+#include "video_core/host_shaders/color_resample_msaa_frag.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "bbport_toggles.h"
 #include <cstdio>
@@ -56,9 +60,27 @@ bool SceneTargets::Blittable(vk::Format format) const {
     const auto required = vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst;
     return (features & required) == required;
 }
+static bool EasuFormat(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR16G16B16A16Sfloat:
+    case vk::Format::eR8G8B8A8Unorm:
+    case vk::Format::eR8G8B8A8Srgb:
+    case vk::Format::eB8G8R8A8Unorm:
+    case vk::Format::eB8G8R8A8Srgb:
+    case vk::Format::eB10G11R11UfloatPack32:
+    case vk::Format::eA2B10G10R10UnormPack32:
+    case vk::Format::eA2R10G10B10UnormPack32:
+        return true;
+    default:
+        return false;
+    }
+}
 bool SceneTargets::ShaderResampled(const VideoCore::Image& image) const {
     const auto format = image.backing->image.image_ci.format;
-    if (!image.info.props.is_depth || (Blittable(format) && !force_stencil_bits)) return false;
+    const bool msaa = image.backing->image.image_ci.samples != vk::SampleCountFlagBits::e1;
+    if (!image.info.props.is_depth || (!msaa && Blittable(format) && !force_stencil_bits)) {
+        return false;
+    }
     const auto features = Features(format);
     const auto required = vk::FormatFeatureFlagBits::eSampledImage |
                           vk::FormatFeatureFlagBits::eDepthStencilAttachment;
@@ -84,9 +106,22 @@ static u32 SizeDivisor(const VideoCore::ImageInfo& i, SceneResolution::Size scen
 bool SceneTargets::Eligible(const VideoCore::Image& image) const {
     const auto& i = image.info;
     const u32 div = SizeDivisor(i, size);
-    if (!div || i.size.depth != 1 || i.resources.layers != 1 || i.num_samples != 1 ||
-        i.props.is_block || !image.backing || image.backing->num_samples != 1) {
+    if (!div || i.size.depth != 1 || i.resources.layers != 1 || i.props.is_block || !image.backing) {
         return false;
+    }
+    const bool msaa = i.num_samples != 1 || image.backing->num_samples != 1;
+    if (msaa) {
+        if (!allow_msaa || div != 1 || i.resources.levels != 1 ||
+            i.num_samples != image.backing->num_samples) {
+            return false;
+        }
+        if (i.props.is_depth) {
+            return ShaderResampled(image);
+        }
+        const auto format = image.backing->image.image_ci.format;
+        const auto required = vk::FormatFeatureFlagBits::eSampledImage |
+                              vk::FormatFeatureFlagBits::eColorAttachment;
+        return EasuFormat(format) && (Features(format) & required) == required;
     }
     if (i.resources.levels != 1) {
         // Mip chains (the bloom pyramid at half resolution): one blitted proxy per level.
@@ -108,11 +143,13 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
     if (next == size) return false;
     ResolveAll();
     scheduler.Finish();
+    scheduler.PopPendingOperations();
     entries.clear(); // no command buffer can still reference these images/views
     tracked.clear();
     ++generation;
     recent = {};
     size = next;
+    if (!Reduced()) fsr.reset();
     std::printf("Scene resolution: raster %ux%u, half-resolution targets %ux%u, UI %ux%u (live)\n",
                 size.width, size.height, size.width / 2, size.height / 2,
                 SceneResolution::Native().width, SceneResolution::Native().height);
@@ -125,26 +162,14 @@ void SceneTargets::ResolveAll() {
         }
     }
 }
-static bool EasuFormat(vk::Format format) {
-    switch (format) {
-    case vk::Format::eR16G16B16A16Sfloat:
-    case vk::Format::eR8G8B8A8Unorm:
-    case vk::Format::eR8G8B8A8Srgb:
-    case vk::Format::eB8G8R8A8Unorm:
-    case vk::Format::eB8G8R8A8Srgb:
-    case vk::Format::eB10G11R11UfloatPack32:
-    case vk::Format::eA2B10G10R10UnormPack32:
-    case vk::Format::eA2R10G10B10UnormPack32:
-        return true;
-    default:
-        return false;
-    }
-}
 void SceneTargets::UpscaleColors(bool sharpen, float rcas_attenuation) {
     if (!Reduced()) return;
     for (auto& [key, entry] : entries) {
         Entry& e = *entry;
-        if (!e.state.dirty || e.level != 0) continue;
+        if (!e.state.dirty || e.level != 0 ||
+            e.image.image_ci.samples != vk::SampleCountFlagBits::e1) {
+            continue;
+        }
         auto* original = lookup(e.source, e.uid);
         const auto& native = SceneResolution::Native();
         if (!original || original->info.props.is_depth || original->info.size.width != native.width ||
@@ -269,6 +294,8 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     }
     const vk::Image src = to_native ? vk::Image(e.image) : original.GetImage();
     const vk::Image dst = to_native ? original.GetImage() : vk::Image(e.image);
+    const auto samples = e.image.image_ci.samples;
+    const bool msaa = samples != vk::SampleCountFlagBits::e1;
     if (ShaderResampled(original)) {
         constexpr auto read_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         constexpr auto write_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
@@ -287,8 +314,31 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
         const auto& proxy = e.image.image_ci.extent;
         Resample(src, dst, original,
                  to_native ? vk::Extent2D{original.info.size.width, original.info.size.height}
-                           : vk::Extent2D{proxy.width, proxy.height});
+                           : vk::Extent2D{proxy.width, proxy.height},
+                 samples);
         // (Depth proxies are single-level: Eligible.)
+        if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
+        copying = false;
+        return;
+    }
+    if (msaa && !original.info.props.is_depth) {
+        constexpr auto read_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+        constexpr auto write_layout = vk::ImageLayout::eColorAttachmentOptimal;
+        constexpr auto read_stage = vk::PipelineStageFlagBits2::eFragmentShader;
+        constexpr auto write_stage = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+        constexpr auto read_access = vk::AccessFlagBits2::eShaderSampledRead;
+        constexpr auto write_access = vk::AccessFlagBits2::eColorAttachmentWrite;
+        runtime.Transit(&original, to_native ? write_layout : read_layout,
+                        to_native ? write_stage : read_stage,
+                        to_native ? write_access : read_access);
+        runtime.FlushBarriers();
+        Transition(e, original.aspect_mask, to_native ? read_layout : write_layout,
+                   to_native ? read_stage : write_stage, to_native ? read_access : write_access);
+        const auto& proxy = e.image.image_ci.extent;
+        ResampleColorMsaa(src, dst, original,
+                          to_native ? vk::Extent2D{original.info.size.width, original.info.size.height}
+                                    : vk::Extent2D{proxy.width, proxy.height},
+                          samples);
         if (to_native) e.state.Resolved(); else e.state.CopiedToProxy();
         copying = false;
         return;
@@ -328,11 +378,12 @@ void SceneTargets::Copy(Entry& e, VideoCore::Image& original, bool to_native) {
     copying = false;
 }
 void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
-                            vk::Extent2D dst_size) {
+                            vk::Extent2D dst_size, vk::SampleCountFlagBits samples) {
     const auto device = instance.GetDevice();
     const auto format = original.backing->image.image_ci.format;
+    const bool msaa = samples != vk::SampleCountFlagBits::e1;
     const bool stencil = bool(original.aspect_mask & vk::ImageAspectFlagBits::eStencil);
-    const bool stencil_bits = stencil && !depth_stencil_frag;
+    const bool stencil_bits = stencil && !(msaa ? depth_stencil_msaa_frag : depth_stencil_frag);
     const auto make_view = [&](vk::Image image, vk::ImageAspectFlags aspect,
                                vk::ImageUsageFlags usage) {
         const vk::ImageViewUsageCreateInfo usage_ci{.usage = usage};
@@ -353,7 +404,7 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
         if (stencil_view) device.destroyImageView(stencil_view);
         device.destroyImageView(target_view);
     });
-    const auto pipeline = ResamplePipeline(format, stencil);
+    const auto pipeline = ResamplePipeline(format, true, stencil, samples);
     const auto layout = *resample_layout;
     scheduler.Record([=](vk::CommandBuffer cmd) {
         const vk::RenderingAttachmentInfo attachment{
@@ -408,17 +459,72 @@ void SceneTargets::Resample(vk::Image src, vk::Image dst, const VideoCore::Image
     // The guest pipelines' dynamic state must be emitted again after this pipeline.
     scheduler.GetDynamicState().Invalidate();
 }
+void SceneTargets::ResampleColorMsaa(vk::Image src, vk::Image dst,
+                                     const VideoCore::Image& original, vk::Extent2D dst_size,
+                                     vk::SampleCountFlagBits samples) {
+    const auto device = instance.GetDevice();
+    const auto format = original.backing->image.image_ci.format;
+    const auto make_view = [&](vk::Image image, vk::ImageUsageFlags usage) {
+        const vk::ImageViewUsageCreateInfo usage_ci{.usage = usage};
+        return Check(device.createImageView({
+            .pNext = &usage_ci, .image = image, .viewType = vk::ImageViewType::e2D,
+            .format = format, .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+    };
+    const auto src_view = make_view(src, vk::ImageUsageFlagBits::eSampled);
+    const auto target_view = make_view(dst, vk::ImageUsageFlagBits::eColorAttachment);
+    scheduler.DeferOperation([device, src_view, target_view] {
+        device.destroyImageView(src_view);
+        device.destroyImageView(target_view);
+    });
+    const auto pipeline = ResamplePipeline(format, false, false, samples);
+    const auto layout = *resample_layout;
+    scheduler.Record([=](vk::CommandBuffer cmd) {
+        const vk::RenderingAttachmentInfo attachment{
+            .imageView = target_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eDontCare,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        cmd.beginRendering({
+            .renderArea = {{0, 0}, dst_size}, .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &attachment,
+        });
+        const vk::DescriptorImageInfo info{{}, src_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+        const vk::WriteDescriptorSet write{
+            .dstBinding = 0, .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eSampledImage,
+            .pImageInfo = &info,
+        };
+        cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, layout, 0, write);
+        cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmd.setViewportWithCount(vk::Viewport{0.f, 0.f, float(dst_size.width),
+                                              float(dst_size.height), 0.f, 1.f});
+        cmd.setScissorWithCount(vk::Rect2D{{0, 0}, dst_size});
+        cmd.draw(3, 1, 0, 0);
+        cmd.endRendering();
+    });
+    scheduler.GetDynamicState().Invalidate();
+}
 void SceneTargets::CreateResampleResources() {
     const auto device = instance.GetDevice();
     fs_tri_vert = vk::UniqueShaderModule(CompileSPV(FS_TRI_VERT, device), device);
     depth_frag = vk::UniqueShaderModule(CompileSPV(DEPTH_RESAMPLE_FRAG, device), device);
+    depth_msaa_frag = vk::UniqueShaderModule(CompileSPV(DEPTH_RESAMPLE_MSAA_FRAG, device), device);
+    color_msaa_frag = vk::UniqueShaderModule(CompileSPV(COLOR_RESAMPLE_MSAA_FRAG, device), device);
     if (instance.IsShaderStencilExportSupported() && !force_stencil_bits) {
         depth_stencil_frag =
             vk::UniqueShaderModule(CompileSPV(DEPTH_STENCIL_RESAMPLE_FRAG, device), device);
+        depth_stencil_msaa_frag =
+            vk::UniqueShaderModule(CompileSPV(DEPTH_STENCIL_RESAMPLE_MSAA_FRAG, device), device);
     }
     if (!depth_stencil_frag) {
         stencil_bits_frag =
             vk::UniqueShaderModule(CompileSPV(DEPTH_STENCIL_BITS_FRAG, device), device);
+    }
+    if (!depth_stencil_msaa_frag) {
+        stencil_bits_msaa_frag =
+            vk::UniqueShaderModule(CompileSPV(DEPTH_STENCIL_BITS_MSAA_FRAG, device), device);
     }
     const std::array bindings{
         vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eSampledImage, 1,
@@ -437,15 +543,18 @@ void SceneTargets::CreateResampleResources() {
         .pushConstantRangeCount = 1, .pPushConstantRanges = &push,
     }));
 }
-vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
-    const bool stencil_bits = stencil && !depth_stencil_frag;
-    const std::pair key{format, stencil};
+vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool is_depth, bool stencil,
+                                             vk::SampleCountFlagBits samples) {
+    const bool msaa = samples != vk::SampleCountFlagBits::e1;
+    const bool stencil_bits =
+        is_depth && stencil && !(msaa ? depth_stencil_msaa_frag : depth_stencil_frag);
+    const ResampleKey key{format, is_depth, stencil, samples};
     for (const auto& [k, pipeline] : resample_pipelines) if (k == key) return *pipeline;
     const vk::PipelineInputAssemblyStateCreateInfo input_assembly{
         .topology = vk::PrimitiveTopology::eTriangleList,
     };
     const vk::PipelineMultisampleStateCreateInfo multisampling{
-        .rasterizationSamples = vk::SampleCountFlagBits::e1,
+        .rasterizationSamples = samples,
     };
     // Reference, compare and write masks are static; the exported value replaces the reference.
     const vk::StencilOpState stencil_op{
@@ -454,9 +563,9 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
         .compareMask = 0xff, .writeMask = 0xff, .reference = 0,
     };
     const vk::PipelineDepthStencilStateCreateInfo depth_state{
-        .depthTestEnable = true, .depthWriteEnable = true,
+        .depthTestEnable = is_depth, .depthWriteEnable = is_depth,
         .depthCompareOp = vk::CompareOp::eAlways,
-        .stencilTestEnable = stencil, .front = stencil_op, .back = stencil_op,
+        .stencilTestEnable = is_depth && stencil, .front = stencil_op, .back = stencil_op,
     };
     const std::array dynamic_states{vk::DynamicState::eViewportWithCount,
                                     vk::DynamicState::eScissorWithCount,
@@ -465,19 +574,40 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     const vk::PipelineDynamicStateCreateInfo dynamic_info{
         .dynamicStateCount = stencil_bits ? 4u : 2u, .pDynamicStates = dynamic_states.data(),
     };
+    vk::ShaderModule frag_module{};
+    if (!is_depth) {
+        frag_module = *color_msaa_frag;
+    } else if (msaa) {
+        frag_module = stencil ? (stencil_bits ? *stencil_bits_msaa_frag : *depth_stencil_msaa_frag)
+                              : *depth_msaa_frag;
+    } else {
+        frag_module = stencil ? (stencil_bits ? *stencil_bits_frag : *depth_stencil_frag)
+                              : *depth_frag;
+    }
     const std::array stages{
         vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eVertex,
                                           .module = *fs_tri_vert, .pName = "main"},
         vk::PipelineShaderStageCreateInfo{.stage = vk::ShaderStageFlagBits::eFragment,
-                                          .module = stencil ? (stencil_bits ? *stencil_bits_frag :
-                                                             *depth_stencil_frag) : *depth_frag,
-                                          .pName = "main"},
+                                          .module = frag_module, .pName = "main"},
     };
-    const vk::PipelineRenderingCreateInfo rendering{
-        .depthAttachmentFormat = format,
-        .stencilAttachmentFormat = stencil ? format : vk::Format::eUndefined,
+    const vk::PipelineRenderingCreateInfo rendering =
+        is_depth ? vk::PipelineRenderingCreateInfo{
+                       .depthAttachmentFormat = format,
+                       .stencilAttachmentFormat = stencil ? format : vk::Format::eUndefined,
+                   }
+                 : vk::PipelineRenderingCreateInfo{
+                       .colorAttachmentCount = 1,
+                       .pColorAttachmentFormats = &format,
+                   };
+    const vk::PipelineColorBlendAttachmentState color_attachment{
+        .blendEnable = false,
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
     };
-    const vk::PipelineColorBlendStateCreateInfo color_blending{};
+    const vk::PipelineColorBlendStateCreateInfo color_blending{
+        .attachmentCount = is_depth ? 0u : 1u,
+        .pAttachments = is_depth ? nullptr : &color_attachment,
+    };
     const vk::PipelineViewportStateCreateInfo viewport_info{};
     const vk::PipelineVertexInputStateCreateInfo vertex_input{};
     const vk::PipelineRasterizationStateCreateInfo raster{.lineWidth = 1.f};
@@ -493,17 +623,24 @@ vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil) {
     resample_pipelines.emplace_back(key, std::move(pipeline));
     return result;
 }
-SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
+SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level, bool fill) {
     auto& original = *lookup(id, 0);
     const u64 key = Key(original.image_uid, level);
+    const auto samples = original.backing->image.image_ci.samples;
     // A draw has up to six targets, mostly the same as the previous draw's.
     for (const auto& [recent_key, recent_entry] : recent) {
-        if (recent_entry && recent_key == key) {
-            if (!recent_entry->state.valid) Copy(*recent_entry, original, false);
+        if (recent_entry && recent_key == key &&
+            recent_entry->image.image_ci.samples == samples) {
+            if (fill && !recent_entry->state.valid) Copy(*recent_entry, original, false);
             return *recent_entry;
         }
     }
     auto& entry = entries[key];
+    if (entry && entry->image.image_ci.samples != samples) {
+        scheduler.Finish();
+        entry.reset();
+        recent = {};
+    }
     original.scene_proxy = true;
     if (!entry) {
         entry = std::make_unique<Entry>();
@@ -520,7 +657,7 @@ SceneTargets::Entry& SceneTargets::Get(VideoCore::ImageId id, u32 level) {
         tracked.insert(original.image_uid);
     }
     recent[recent_next++ % recent.size()] = {key, entry.get()};
-    if (!entry->state.valid) Copy(*entry, original, false);
+    if (fill && !entry->state.valid) Copy(*entry, original, false);
     return *entry;
 }
 vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
@@ -539,9 +676,10 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info) {
+                                               const VideoCore::ImageViewInfo& info,
+                                               bool skip_fill) {
     auto& original = *lookup(id, 0);
-    auto& e = Get(id, info.range.base.level);
+    auto& e = Get(id, info.range.base.level, !skip_fill);
     const bool depth = original.info.props.is_depth;
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
                               : vk::ImageLayout::eColorAttachmentOptimal;
@@ -558,8 +696,52 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
 }
+bool SceneTargets::HasDirtyProxy(const VideoCore::Image& image, u32 level) const {
+    if (!image.scene_proxy) return false;
+    const auto it = entries.find(Key(image.image_uid, level));
+    return it != entries.end() && it->second->state.dirty;
+}
+bool SceneTargets::ResolveProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_id) {
+    if (!Reduced()) return false;
+    auto* src = lookup(src_id, 0);
+    auto* dst = lookup(dst_id, 0);
+    if (!src || !dst || !src->scene_proxy || !src->backing || !dst->backing ||
+        src->backing->num_samples <= 1 || dst->backing->num_samples != 1 || !EligibleScene(*dst)) {
+        return false;
+    }
+    const auto src_it = entries.find(Key(src->image_uid, 0));
+    if (src_it == entries.end() || !src_it->second->state.dirty) return false;
+    Entry& src_entry = *src_it->second;
+    if (src_entry.image.image_ci.extent.width != size.width ||
+        src_entry.image.image_ci.extent.height != size.height) {
+        return false;
+    }
+    scheduler.EndRendering();
+    Entry& dst_entry = Get(dst_id, 0, /*fill=*/false);
+    Transition(src_entry, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferSrcOptimal,
+               vk::PipelineStageFlagBits2::eResolve, vk::AccessFlagBits2::eTransferRead);
+    Transition(dst_entry, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferDstOptimal,
+               vk::PipelineStageFlagBits2::eResolve, vk::AccessFlagBits2::eTransferWrite);
+    const vk::ImageResolve region{
+        .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .srcOffset = {0, 0, 0},
+        .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+        .dstOffset = {0, 0, 0},
+        .extent = {size.width, size.height, 1},
+    };
+    scheduler.Record([src_img = vk::Image(src_entry.image), dst_img = vk::Image(dst_entry.image),
+                      region](vk::CommandBuffer cmd) {
+        cmd.resolveImage(src_img, vk::ImageLayout::eTransferSrcOptimal, dst_img,
+                         vk::ImageLayout::eTransferDstOptimal, region);
+    });
+    dst_entry.state.ProxyWrite();
+    dst->flags |= VideoCore::ImageFlagBits::GpuModified;
+    dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    return true;
+}
 bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 levels) const {
-    if (copying || !image.scene_proxy || image.info.props.is_depth || levels != 1) {
+    if (copying || !image.scene_proxy || image.info.props.is_depth || levels != 1 ||
+        !image.backing || image.backing->num_samples != 1) {
         return false;
     }
     const auto it = entries.find(Key(image.image_uid, level));

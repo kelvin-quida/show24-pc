@@ -18,6 +18,8 @@ endif()
 # Frame pointers keep the loader's thread dumps (watchdog, SIGUSR2 sampling) walkable.
 add_compile_options(-fno-omit-frame-pointer)
 # bbport: BB_PREFIX_MAP (default on, as release packages are built) records source paths relative to
+option(BBGPU_BUILD_DLL "Build bbgpu as a standalone C-ABI DLL on Windows" OFF)
+option(BBGPU_GPU_ONLY "Exclude bbnet and FFmpeg/avplayer/videodec2 from bbgpu" OFF)
 # the repository (./gpu/..., ./src/...) instead of the build machine's folders, in __FILE__ (log and
 # assert locations) and debug information. OFF keeps absolute paths for local debugging.
 option(BB_PREFIX_MAP "Record source paths relative to the repository" ON)
@@ -140,6 +142,10 @@ add_host_shader(buffer_multi_copy.comp buffer_multi_copy_comp)
 add_host_shader(depth_resample.frag depth_resample_frag)
 add_host_shader(depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
 add_host_shader(depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
+add_host_shader(depth_resample.frag depth_resample_msaa_frag SRC_MSAA=1)
+add_host_shader(depth_resample.frag depth_stencil_resample_msaa_frag SRC_MSAA=1 HAS_STENCIL=1)
+add_host_shader(depth_resample.frag depth_stencil_bits_msaa_frag SRC_MSAA=1 STENCIL_BITS=1)
+add_host_shader(color_resample_msaa.frag color_resample_msaa_frag)
 add_host_shader(camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
 add_host_shader(frame_gen_inputs.comp frame_gen_inputs_comp)
 add_host_shader(frame_gen_ui.comp frame_gen_ui_comp)
@@ -158,23 +164,40 @@ set(COMMON
     shadps4/common/path_util.cpp shadps4/common/rdtsc.cpp shadps4/common/spin_lock.cpp shadps4/common/recursive_lock.cpp
     shadps4/common/string_util.cpp shadps4/common/thread.cpp shadps4/common/signal_context.cpp
     shim/common/logging/log.cpp)
-file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
-pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+if (NOT BBGPU_GPU_ONLY)
+    file(GLOB AVPLAYER CONFIGURE_DEPENDS shadps4/core/libraries/avplayer/*.cpp)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+endif()
 file(GLOB SHIM_SOURCES CONFIGURE_DEPENDS shim/*.cpp shim/*/*.cpp)
 # Windows: a DLL cannot leave the runtime_* symbols for bb-probe.exe to resolve, so the
-# library is static there and linked into the executable.
-if (WIN32)
+# library is static there and linked into the executable (unless BBGPU_BUILD_DLL is ON).
+if (BBGPU_BUILD_DLL)
+    set(BBGPU_KIND SHARED)
+elseif (WIN32)
     set(BBGPU_KIND STATIC)
 else()
     set(BBGPU_KIND SHARED)
 endif()
-add_library(bbgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOURCES}
-    shadps4/core/libraries/gnmdriver/gnmdriver.cpp
-    shadps4/core/libraries/videoout/driver.cpp shadps4/core/libraries/videoout/video_out.cpp
-    shadps4/core/libraries/kernel/equeue.cpp ${AVPLAYER}
-    shadps4/core/libraries/videodec/video_utils.cpp
-    shadps4/core/libraries/videodec/videodec2.cpp shadps4/core/libraries/videodec/videodec2_impl.cpp)
+if (BBGPU_GPU_ONLY)
+    add_library(bbgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOURCES}
+        shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+        shadps4/core/libraries/videoout/driver.cpp shadps4/core/libraries/videoout/video_out.cpp
+        shadps4/core/libraries/kernel/equeue.cpp)
+    target_compile_definitions(bbgpu PRIVATE BBGPU_GPU_ONLY=1)
+else()
+    add_library(bbgpu ${BBGPU_KIND} ${VIDEO_CORE} ${RECOMPILER} ${COMMON} ${SHIM_SOURCES}
+        shadps4/core/libraries/gnmdriver/gnmdriver.cpp
+        shadps4/core/libraries/videoout/driver.cpp shadps4/core/libraries/videoout/video_out.cpp
+        shadps4/core/libraries/kernel/equeue.cpp ${AVPLAYER}
+        shadps4/core/libraries/videodec/video_utils.cpp
+        shadps4/core/libraries/videodec/videodec2.cpp shadps4/core/libraries/videodec/videodec2_impl.cpp)
+endif()
+if (BBGPU_BUILD_DLL)
+    target_compile_definitions(bbgpu PRIVATE BBGPU_BUILD_DLL=1)
+    target_include_directories(bbgpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/gpu")
+endif()
 add_dependencies(bbgpu host_shaders)
+if (NOT BBGPU_GPU_ONLY)
 # bbport co-op: PS4 network and PSN libraries with the shadNet client, from shadp2p
 # (github.com/Wozzardman/shadp2p, GPL-2.0), for private Bloodborne co-op servers.
 find_package(Protobuf CONFIG QUIET)
@@ -229,6 +252,7 @@ if (WIN32)
     target_link_libraries(bbnet PUBLIC ws2_32 iphlpapi bcrypt crypt32)
 endif()
 target_link_libraries(bbgpu PUBLIC bbnet)
+endif() # NOT BBGPU_GPU_ONLY
 # In-game settings menu: Dear ImGui (third_party/imgui, MIT) with its Vulkan backend, and an
 # embedded Cyrillic font (third_party/fonts).
 target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
@@ -249,14 +273,17 @@ endif()
 target_link_libraries(bbgpu PRIVATE ffx-vulkan::portable ffx-vulkan::fsr4-v07-vulkan
     ffx-vulkan::fsr3-vk-framegeneration-3.1.6)
 target_link_libraries(bbgpu PUBLIC Vulkan::Headers fmt::fmt Boost::headers magic_enum::magic_enum
-    tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 PkgConfig::FFMPEG miniz::miniz Zydis::Zydis sirit)
+    tsl::robin_map GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH PkgConfig::SDL3 miniz::miniz Zydis::Zydis sirit)
+if (NOT BBGPU_GPU_ONLY)
+    target_link_libraries(bbgpu PUBLIC PkgConfig::FFMPEG)
+endif()
 if (WIN32)
     # Guest code is entered with the System V ABI; NOMINMAX/WIN32_LEAN_AND_MEAN keep
     # <windows.h> out of the way of std::min/max and the Vulkan/SDL headers.
     target_compile_definitions(bbgpu PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(bbgpu PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/bb_win_compat.h)
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
-    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm)
+    target_link_libraries(bbgpu PUBLIC Vulkan::Vulkan ws2_32 bcrypt ntdll synchronization winmm onecore -pthread)
 else()
     # the xbyak submodule, as on Windows (no system package needed).
     target_include_directories(bbgpu PRIVATE third_party/xbyak)
@@ -265,7 +292,7 @@ endif()
 
 # bbport (Windows): bbgpu is a static library there, so the loader and the HLE runtime are
 # linked here, where CMake knows its dependencies (build.sh builds them with ninja).
-if (WIN32)
+if (WIN32 AND NOT BBGPU_BUILD_DLL)
     enable_language(RC)
     # The release version (VERSION at the root) in the executables' version resource.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ../VERSION)

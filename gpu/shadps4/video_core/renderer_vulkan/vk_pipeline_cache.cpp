@@ -955,13 +955,18 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             const auto& col_buf = regs.color_buffers[cb];
             if (col_buf && regs.color_target_mask.GetMask(cb) &&
                 // Heights are padded to the tiling (1920x1088 color, 1920x1152 depth).
+                // Sample counts must match too: attaching a 4x MSAA motion target alongside a
+                // 1-sample color target violates VUID-VkRenderingInfo-imageView-09429 on AMD.
                 (col_buf.Pitch() != regs.depth_buffer.Pitch() ||
-                 std::abs(s32(col_buf.Height()) - s32(regs.depth_buffer.Height())) >= 128)) {
+                 std::abs(s32(col_buf.Height()) - s32(regs.depth_buffer.Height())) >= 128 ||
+                 col_buf.NumSamples() != regs.depth_buffer.NumSamples())) {
                 static std::atomic<int> reported{0};
                 if (reported.fetch_add(1) < 8) {
-                    std::printf("Object motion: pass skipped, target %u %ux%u, depth %ux%u\n", cb,
-                                col_buf.Pitch(), col_buf.Height(), regs.depth_buffer.Pitch(),
-                                regs.depth_buffer.Height());
+                    std::printf("Object motion: pass skipped, target %u %ux%u (%u samples), "
+                                "depth %ux%u (%u samples)\n",
+                                cb, col_buf.Pitch(), col_buf.Height(), col_buf.NumSamples(),
+                                regs.depth_buffer.Pitch(), regs.depth_buffer.Height(),
+                                regs.depth_buffer.NumSamples());
                 }
                 scene_pass = false;
             }

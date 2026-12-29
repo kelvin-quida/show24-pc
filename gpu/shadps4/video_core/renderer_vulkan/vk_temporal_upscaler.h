@@ -196,6 +196,8 @@ private:
     void CreatePipelines();
     /// Records the reactive mask pass; false when there is no snapshot this frame.
     bool RecordReactive(vk::ImageView color_view);
+    /// Ensures the single-sample R32F copy of an MSAA scene depth exists at `w` x `h`.
+    void EnsureDepthResolve(u32 w, u32 h);
     /// FSR 4 is selected, possible in this session (not BB_RENDER_RES) and has not failed.
     [[nodiscard]] bool UseFsr4() const;
     /// bbport: DLSS selected and the bridge is ready (NVIDIA RTX, bbport_dlss.dll).
@@ -312,11 +314,13 @@ private:
     VideoCore::UniqueImage reactive_image; ///< R8 reactive mask
     vk::UniqueImageView opaque_view;
     vk::UniqueImageView reactive_view;
+    bool reactive_layout_general = false;
     vk::UniqueDescriptorSetLayout reactive_desc_layout;
     vk::UniquePipelineLayout reactive_pipeline_layout;
     vk::UniquePipeline reactive_pipeline;
     VideoCore::UniqueImage depth_resolved_image; ///< R32F: sample 0 of an MSAA scene depth
     vk::UniqueImageView depth_resolved_view;
+    u32 depth_resolved_width = 0, depth_resolved_height = 0;
     vk::UniqueDescriptorSetLayout depth_resolve_desc_layout;
     vk::UniquePipelineLayout depth_resolve_pipeline_layout;
     vk::UniquePipeline depth_resolve_pipeline;

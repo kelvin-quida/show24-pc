@@ -132,6 +132,7 @@ public:
     struct ViewMemo {
         ImageId image_id{};
         const void* backing = nullptr;
+        u32 view_gen = 0;
         ImageViewId view_id{};
     };
 

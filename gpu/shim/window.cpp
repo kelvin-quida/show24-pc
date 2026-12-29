@@ -7,6 +7,7 @@
 #include "common/logging/log.h"
 #include "sdl_window.h"
 #include "bbport_overlay.h"
+#include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 
 namespace {
@@ -96,12 +97,26 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, const char* title) : width{width_}
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED);
+    const bool start_fs = BbSettings::Get().fullscreen.load();
+    if (!start_fs) {
+        SDL_Rect bounds{};
+        if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &bounds) && bounds.w > 0 &&
+            bounds.h > 0) {
+            if (width_ > bounds.w || height_ > bounds.h) {
+                const float scale =
+                    std::min(float(bounds.w) / float(width_), float(bounds.h) / float(height_));
+                width_ = std::max(640, int(width_ * scale));
+                height_ = std::max(360, int(height_ * scale));
+            }
+        }
+    }
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width_);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height_);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
-    const char* fullscreen = std::getenv("BB_FULLSCREEN");
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen && fullscreen[0] == '1');
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, start_fs);
+    applied_fullscreen = start_fs;
+    applied_res_gen = BbSettings::Get().output_res_generation.load();
     base_title = title;
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
@@ -172,6 +187,44 @@ bool WindowSDL::PollEvents() {
     if (!text_active) {
         BbOverlay::UpdateTextInput(window);
     }
+    // Sync fullscreen mode changes requested by the overlay or Alt+Enter.
+    if (const bool want_fs = BbSettings::Get().fullscreen.load(); want_fs != applied_fullscreen) {
+        SDL_SetWindowFullscreen(window, want_fs);
+        applied_fullscreen = want_fs;
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window, &w, &h);
+        if (w > 0 && h > 0) {
+            width = w;
+            height = h;
+        }
+    }
+    // Sync live windowed resize when the user changes Output Resolution in the overlay.
+    if (const u32 gen = BbSettings::Get().output_res_generation.load(); gen != applied_res_gen) {
+        applied_res_gen = gen;
+        const SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+        if (!(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+            const int idx = std::clamp(BbSettings::Get().output_res.load(), 0,
+                                       BbSettings::OutputCount - 1);
+            int rw = BbSettings::OutputWidths[idx];
+            int rh = BbSettings::OutputHeights[idx];
+            SDL_Rect bounds{};
+            if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &bounds) &&
+                bounds.w > 0 && bounds.h > 0 && (rw > bounds.w || rh > bounds.h)) {
+                const float scale =
+                    std::min(float(bounds.w) / float(rw), float(bounds.h) / float(rh));
+                rw = std::max(640, int(rw * scale));
+                rh = std::max(360, int(rh * scale));
+            }
+            SDL_SetWindowSize(window, rw, rh);
+            SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(window, &w, &h);
+            if (w > 0 && h > 0) {
+                width = w;
+                height = h;
+            }
+        }
+    }
     // Mouse look holds the cursor in the window (relative mode) while the game has the focus;
     // the settings menu, text entry and a held Left Alt give it back.
     {
@@ -202,6 +255,15 @@ bool WindowSDL::PollEvents() {
                 SDL_StopTextInput(window);
             }
             UpdateTextTitle();
+            continue;
+        }
+        // Alt+Enter toggles fullscreen and persists it to bbport.ini.
+        if (!text_active && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+            (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) &&
+            (event.key.mod & SDL_KMOD_ALT)) {
+            const bool next = !BbSettings::Get().fullscreen.load();
+            BbSettings::Get().fullscreen.store(next);
+            BbSettings::Save();
             continue;
         }
         // BB_TEXTURE_DUMP=1: F10 saves the textures of the next frame (user/texture_dump).

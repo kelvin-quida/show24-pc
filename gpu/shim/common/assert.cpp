@@ -25,10 +25,43 @@ static void abandon_speculation() {
 #endif
 }
 
+#if defined(BBGPU_BUILD_DLL) && defined(_WIN32)
+extern "C" {
+__declspec(dllimport) void* __stdcall GetCurrentProcess(void);
+__declspec(dllimport) int __stdcall TerminateProcess(void* process, unsigned int exit_code);
+}
+#endif
+
+static thread_local bool g_assert_msg_logged = false;
+
+static void write_assert_log(const char* msg) {
+    char path[1024];
+    const char* user_dir = std::getenv("BB_GPU_USER_DIR");
+    if (user_dir && user_dir[0] != '\0') {
+        std::snprintf(path, sizeof(path), "%s/../last_bbgpu_assert.txt", user_dir);
+    } else {
+        std::snprintf(path, sizeof(path), "last_bbgpu_assert.txt");
+    }
+    FILE* fp = std::fopen(path, "wb");
+    if (fp) {
+        std::fprintf(fp, "%s\n", (msg && msg[0]) ? msg : "GPU library assertion failed (no message)");
+        std::fflush(fp);
+        std::fclose(fp);
+    }
+}
+
 void assert_fail_impl() {
     abandon_speculation();
+    if (!g_assert_msg_logged) {
+        write_assert_log("assert_fail_impl() / UNREACHABLE() triggered without message");
+    }
+    g_assert_msg_logged = false;
     std::fflush(stdout);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);
+    std::fflush(stderr);
+#if defined(BBGPU_BUILD_DLL) && defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), 23u);
+#endif
     std::_Exit(23);
 }
 
@@ -38,6 +71,10 @@ void assert_fail_impl() {
 }
 
 void assert_fail_debug_msg(const char* msg) {
+    g_assert_msg_logged = true;
+    write_assert_log(msg);
+    std::fprintf(stderr, "\n[BBGPU ASSERTION FAILED]\n%s\n", msg ? msg : "(null)");
+    std::fflush(stderr);
     LOG_CRITICAL(Debug, "Assertion Failed!\n{}", msg);
     assert_fail_impl();
 }

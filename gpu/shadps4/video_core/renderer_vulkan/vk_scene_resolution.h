@@ -26,6 +26,8 @@ public:
     SceneTargets(const Instance&, Scheduler&, Runtime&, Lookup);
     ~SceneTargets();
     bool SetSize(SceneResolution::Size);
+    void SetAllowMsaa(bool allow) { allow_msaa = allow; }
+    [[nodiscard]] bool AllowMsaa() const noexcept { return allow_msaa; }
     SceneResolution::Size Size() const { return size; }
     bool Reduced() const { return size != SceneResolution::Size{}; }
     /// A reduced proxy can stand in for the image: a 1920x1080 scene target or, scaled by
@@ -41,7 +43,9 @@ public:
         vk::ImageLayout layout;
         vk::ImageUsageFlags usage;
     };
-    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
+    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool skip_fill = false);
+    bool ResolveProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_id);
+    [[nodiscard]] bool HasDirtyProxy(const VideoCore::Image& image, u32 level = 0) const;
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
@@ -85,17 +89,27 @@ private:
     static constexpr u64 Key(u64 uid, u32 level) {
         return uid << 4 | level;
     }
-    Entry& Get(VideoCore::ImageId, u32 level = 0);
+    Entry& Get(VideoCore::ImageId, u32 level = 0, bool fill = true);
     vk::ImageView View(Entry&, const VideoCore::Image&, const VideoCore::ImageViewInfo&);
     void Copy(Entry&, VideoCore::Image&, bool to_native);
-    // Depth/stencil formats without blit support (D32S8 on RADV) are resampled by a
-    // fullscreen draw writing gl_FragDepth and, with stencil export, the stencil value.
+    // Depth/stencil formats without blit support (D32S8 on RADV) or MSAA targets are resampled
+    // by a fullscreen draw writing gl_FragDepth / stencil or per-sample color.
     vk::FormatFeatureFlags Features(vk::Format) const;
     bool Blittable(vk::Format) const;
     bool ShaderResampled(const VideoCore::Image&) const;
     void Resample(vk::Image src, vk::Image dst, const VideoCore::Image& original,
-                  vk::Extent2D dst_size);
-    vk::Pipeline ResamplePipeline(vk::Format, bool stencil);
+                  vk::Extent2D dst_size, vk::SampleCountFlagBits samples);
+    void ResampleColorMsaa(vk::Image src, vk::Image dst, const VideoCore::Image& original,
+                           vk::Extent2D dst_size, vk::SampleCountFlagBits samples);
+    struct ResampleKey {
+        vk::Format format;
+        bool is_depth;
+        bool stencil;
+        vk::SampleCountFlagBits samples;
+        bool operator==(const ResampleKey&) const = default;
+    };
+    vk::Pipeline ResamplePipeline(vk::Format, bool is_depth, bool stencil,
+                                  vk::SampleCountFlagBits samples);
     void CreateResampleResources();
     void Transition(Entry&, vk::ImageAspectFlags, vk::ImageLayout,
                     vk::PipelineStageFlags2, vk::AccessFlags2);
@@ -109,6 +123,7 @@ private:
     bool copying = false;
     std::unique_ptr<HostPasses::FsrPass> fsr; ///< UpscaleColors
     bool force_stencil_bits = false; ///< test the portable resampler on any driver
+    bool allow_msaa = false;
     u64 generation = 0;
     mutable std::unordered_map<vk::Format, vk::FormatFeatureFlags> format_features;
     mutable std::array<vk::FormatFeatureFlags, 256> format_table{};
@@ -116,8 +131,10 @@ private:
     std::array<std::pair<u64, Entry*>, 8> recent{}; ///< last entries by Key
     u32 recent_next = 0;
     vk::UniqueShaderModule fs_tri_vert, depth_frag, depth_stencil_frag, stencil_bits_frag;
+    vk::UniqueShaderModule depth_msaa_frag, depth_stencil_msaa_frag, stencil_bits_msaa_frag;
+    vk::UniqueShaderModule color_msaa_frag;
     vk::UniqueDescriptorSetLayout resample_set_layout;
     vk::UniquePipelineLayout resample_layout;
-    std::vector<std::pair<std::pair<vk::Format, bool>, vk::UniquePipeline>> resample_pipelines;
+    std::vector<std::pair<ResampleKey, vk::UniquePipeline>> resample_pipelines;
 };
 } // namespace Vulkan

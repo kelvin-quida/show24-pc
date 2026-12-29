@@ -13,6 +13,7 @@
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "bbport_overlay.h"
+#include "bbport_settings.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -433,6 +434,21 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         texture_cache.UpdateImage(image_id);
     }
 
+    // Drive presenter output resolution from BbSettings on the draw thread.
+    // Finish in-flight GPU work before GetRenderFrame / FsrPass recreate images at a new size.
+    auto& settings = BbSettings::Get();
+    const int out_idx = std::clamp(settings.output_res.load(), 0, BbSettings::OutputCount - 1);
+    const u32 out_w = u32(BbSettings::OutputWidths[out_idx]);
+    const u32 out_h = u32(BbSettings::OutputHeights[out_idx]);
+    if (out_idx != last_output_res) {
+        if (last_output_res != -1) {
+            draw_scheduler.Finish();
+        }
+        last_output_res = out_idx;
+    }
+    expected_frame_width = out_w;
+    expected_frame_height = out_h;
+
     Frame* frame = GetRenderFrame();
 
     const auto frame_subresources = vk::ImageSubresourceRange{
@@ -510,8 +526,29 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
+    const int upscaler_mode = settings.upscaler.load();
+    const bool env_fsr1 = EmulatorSettings.IsFsrEnabled();
+    const bool fsr_allowed = upscaler_mode != BbSettings::UpscalerOff || env_fsr1;
+    const bool temporal_ran = settings.temporal_active_last_frame.load();
+    const bool upscaling = frame->width > image_size.width || frame->height > image_size.height;
+    const bool want_rcas = fsr_allowed && !temporal_ran && settings.sharpen.load() &&
+                           settings.sharpness.load() > 0.001f;
+    HostPasses::FsrPass::Settings live_fsr{};
+    live_fsr.enable = fsr_allowed &&
+                      (upscaling || (want_rcas && frame->width == image_size.width &&
+                                     frame->height == image_size.height));
+    live_fsr.use_rcas = want_rcas || (env_fsr1 && EmulatorSettings.IsRcasEnabled() &&
+                                      upscaler_mode == BbSettings::UpscalerOff);
+    live_fsr.rcas_attenuation =
+        (upscaler_mode == BbSettings::UpscalerOff && env_fsr1)
+            ? static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f)
+            : BbSettings::RcasAttenuation(settings.sharpness.load());
+
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
-                                 fsr_settings, frame->is_hdr);
+                                 live_fsr, frame->is_hdr);
+    settings.presenter_fsr_active.store(DebugState.is_using_fsr, std::memory_order_relaxed);
+    settings.presented_width.store(int(frame->width), std::memory_order_relaxed);
+    settings.presented_height.store(int(frame->height), std::memory_order_relaxed);
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.
@@ -524,6 +561,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // Above about 165 FPS (6 ms) the game is faster than displays show generated frames:
     // generating would only take GPU time from it.
     const bool fast_game = game_frame_ms.load(std::memory_order_relaxed) < 6.0;
+    settings.frame_gen_paused_high_fps.store(fast_game && frame_generator->Wanted(),
+                                             std::memory_order_relaxed);
     static bool reported_fast = false;
     if (fast_game && frame_generator->Wanted() && !reported_fast) {
         reported_fast = true;
@@ -553,7 +592,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             };
             cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_target});
             const auto scaled = fsr_pass.Render(cmdbuf, source, hudless_size,
-                                                {frame->width, frame->height}, fsr_settings,
+                                                {frame->width, frame->height}, live_fsr,
                                                 frame->is_hdr);
             pp_pass.Render(cmdbuf, scaled, hudless_size, hudless_frame, pp_settings);
             hudless = hudless_frame.image;
@@ -571,6 +610,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
                 hudless, hudless_view, frame->width, frame->height, outputs);
         }
     }
+    settings.frame_gen_active.store(frame->generated_count > 0, std::memory_order_relaxed);
     if (frame_dump) {
         // The presented image as the swapchain blit reads it (General after the pass), and
         // the generated frames shown before it.
@@ -621,6 +661,21 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
 Frame* Presenter::PrepareBlankFrame(bool present_thread) {
     // Request a free presentation frame.
+    // Drive presenter output resolution from BbSettings on the draw thread.
+    // Finish in-flight GPU work before GetRenderFrame / FsrPass recreate images at a new size.
+    auto& settings = BbSettings::Get();
+    const int out_idx = std::clamp(settings.output_res.load(), 0, BbSettings::OutputCount - 1);
+    const u32 out_w = u32(BbSettings::OutputWidths[out_idx]);
+    const u32 out_h = u32(BbSettings::OutputHeights[out_idx]);
+    if (out_idx != last_output_res) {
+        if (last_output_res != -1) {
+            draw_scheduler.Finish();
+        }
+        last_output_res = out_idx;
+    }
+    expected_frame_width = out_w;
+    expected_frame_height = out_h;
+
     Frame* frame = GetRenderFrame();
     frame->generated_count = 0;
 
@@ -973,18 +1028,10 @@ Frame* Presenter::GetRenderFrame() {
 }
 
 void Presenter::SetExpectedGameSize(s32 width, s32 height) {
-    if (width <= 0 || height <= 0) {
-        return; // no surface (minimized window): keep the last frame size
-    }
-    const float ratio = (float)width / (float)height;
-
-    expected_frame_height = height;
-    expected_frame_width = width;
-    if (ratio > expected_ratio) {
-        expected_frame_width = static_cast<s32>(height * expected_ratio);
-    } else {
-        expected_frame_height = static_cast<s32>(width / expected_ratio);
-    }
+    // Output frame size is driven on the draw thread from BbSettings::output_res;
+    // keep this hook a no-op to avoid racing with PrepareFrame/GetRenderFrame.
+    (void)width;
+    (void)height;
 }
 
 } // namespace Vulkan

@@ -26,7 +26,11 @@ public:
     s32 GetGpuId() { static const auto value = s32(Number("BB_GPU_ID", -1)); return value; }
     u32 GetInternalScreenWidth() { static const auto value = u32(Number("BB_INTERNAL_WIDTH", 1920)); return value; }
     u32 GetInternalScreenHeight() { static const auto value = u32(Number("BB_INTERNAL_HEIGHT", 1080)); return value; }
-    std::string GetPresentMode() { const char* v = std::getenv("BB_PRESENT_MODE"); return v ? v : "Mailbox"; }
+    bool IsUnlockFps() { static const auto value = Flag("BB_UNLOCK_FPS", false); return value; }
+    std::string GetPresentMode() {
+        if (const char* v = std::getenv("BB_PRESENT_MODE"); v && v[0]) return v;
+        return IsUnlockFps() ? "Immediate" : "Mailbox";
+    }
     int GetRcasAttenuation() { static const auto value = int(Number("BB_RCAS_ATTENUATION", 250)); return value; }
     // bbport: Relaxed by default: without readbacks FaceGen reads stale GPU-written vertices
     // (vertex explosions); in Hunter's Nightmare it costs no measurable frame rate.
@@ -36,10 +40,13 @@ public:
     // rate frames alternated 10/20 ms at 100 Hz: judder), and GetFrameLimit() caps the rate at
     // the display refresh, at most 120 (above ~120 FPS movement timing breaks: running slows).
     // An explicit BB_VBLANK_HZ is used as given, without a limit (measurements).
+    // BB_UNLOCK_FPS=1 runs vblank at 480 Hz with frame limit 0 (no cap).
     u32 GetVblankFrequency() {
         static const u32 value = [] {
-            const long hz = Number("BB_VBLANK_HZ", 60);
-            return hz > 0 ? u32(hz) : 480u;
+            const long hz = Number("BB_VBLANK_HZ", -1);
+            if (hz > 0) return u32(hz);
+            if (hz == 0 || Flag("BB_UNLOCK_FPS", false)) return 480u;
+            return 60u;
         }();
         return value;
     }
@@ -48,6 +55,7 @@ public:
         static const u32 value = [] {
             const long limit = Number("BB_FPS_LIMIT", -1);
             if (limit >= 0) return u32(limit);
+            if (Flag("BB_UNLOCK_FPS", false)) return 0u;
             return Number("BB_VBLANK_HZ", 60) > 0 ? 0u : std::min<u32>(BbDisplayRefreshHz(), 120);
         }();
         return value;

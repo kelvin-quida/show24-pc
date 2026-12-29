@@ -10,6 +10,7 @@
 #include "core/libraries/videoout/driver.h"
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
+#include "bbport_settings.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -190,6 +191,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
     pipeline_cache.StartWarmUp();
     camera_motion = std::make_unique<CameraMotion>(instance, scheduler, texture_cache, runtime);
     camera_motion->SetObjectMotion(object_motion.get());
+    scene_targets->SetAllowMsaa(camera_motion->ViewProjectionMode());
     upscaler = std::make_unique<TemporalUpscaler>(instance, scheduler, texture_cache, runtime,
                                                   *camera_motion, *scene_targets);
     if (!EmulatorSettings.IsNullGPU()) {
@@ -1627,22 +1629,37 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         (scene_started || regs.color_buffers[0].Address() != frame_display_address ||
          BbToggle::Disabled(BbToggle::OneFrameStart))) {
         frame_display_address = regs.color_buffers[0].Address();
-        // BB_RENDER_SCALE: this final pass reads the scene: rebuild it at 1920x1080 with FSR 1.
-        if (SceneResolution::SpatialScaling() && scene_started) {
-            static const float rcas = [] {
-                const char* env = std::getenv("BB_RENDER_SHARPNESS");
-                return env ? float(std::atof(env)) : 0.25f;
-            }();
-            scene_targets->UpscaleColors(rcas >= 0.0f, std::max(rcas, 0.0f));
-        }
-        // BB_MLB_TEMPORAL: the temporal upscaler replaces the scene color before this pass
-        // (after FSR 1 above, which rebuilds the other reduced targets).
+        // Run temporal upscaler before FSR 1 rebuilds any other reduced scene targets.
         if (upscaler->Enabled()) {
             upscaler->OnFinalPass();
         }
+        // BB_RENDER_SCALE or live MLB preset scaling: rebuild reduced scene targets with FSR 1.
+        const bool spatial_scale = SceneResolution::SpatialScaling();
+        const bool forward_upscale =
+            spatial_scale || (camera_motion->ViewProjectionMode() && scene_targets->Reduced());
+        if (forward_upscale && scene_started) {
+            bool use_rcas = false;
+            float rcas_atten = 0.25f;
+            if (spatial_scale) {
+                static const float rcas = [] {
+                    const char* env = std::getenv("BB_RENDER_SHARPNESS");
+                    return env ? float(std::atof(env)) : 0.25f;
+                }();
+                use_rcas = rcas >= 0.0f;
+                rcas_atten = std::max(rcas, 0.0f);
+            } else {
+                const auto& settings = BbSettings::Get();
+                use_rcas = settings.sharpen.load();
+                rcas_atten = BbSettings::RcasAttenuation(settings.sharpness.load());
+            }
+            scene_targets->UpscaleColors(use_rcas, rcas_atten);
+        }
+        BbSettings::Get().scene_scaled_active.store(frame_had_reduced_draw,
+                                                    std::memory_order_relaxed);
+        frame_had_reduced_draw = false;
         scene_started = false;
-        // bbport: frame generation's inputs before the final pass (BB_FRAME_GEN_PS), while
-        // this frame's scene depth is still known.
+        // bbport: frame generation's inputs before the final pass (BB_FRAME_GEN_PS or MLB auto),
+        // while this frame's scene depth is still known.
         if (upscaler->Enabled()) {
             const auto* fs = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
             upscaler->OnFrameGenPass(fs ? fs->pgm_hash : 0);
@@ -3660,7 +3677,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
-        if (ring && vp_capture && ring->size == 128 && !desc.IsSpecial()) {
+        if (ring && vp_capture && ring->size >= 64 && ring->size <= 512 && (ring->size % 16) == 0 &&
+            !desc.IsSpecial()) {
             camera_motion->OnViewProjection(
                 reinterpret_cast<const float*>(constant_ring->Data(ring->offset)), vp_y_up);
         }
@@ -3758,8 +3776,9 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
             }
-            if (vp_capture && vsharp.GetSize() == 128 && vsharp.base_address &&
-                memory->IsValidGpuMapping(vsharp.base_address, 128)) {
+            if (vp_capture && vsharp.GetSize() >= 64 && vsharp.GetSize() <= 512 &&
+                (vsharp.GetSize() % 16) == 0 && vsharp.base_address &&
+                memory->IsValidGpuMapping(vsharp.base_address, 64)) {
                 camera_motion->OnViewProjection(
                     reinterpret_cast<const float*>(vsharp.base_address), vp_y_up);
             }
@@ -4627,12 +4646,17 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     // BB_RENDER_SCALE: forward renderers (MLB: one RGBA16F color + D32S8) start the scene at the
     // first pass with the 1920x1080 depth; passes without it (UI, post) are kept native below.
     const bool spatial = SceneResolution::SpatialScaling();
-    if (spatial && key.mrt_mask && db_desc.first &&
+    const bool forward_scale =
+        spatial || (camera_motion->ViewProjectionMode() && scene_targets->Reduced());
+    if (forward_scale && db_desc.first &&
         scene_targets->EligibleScene(texture_cache.GetImage(db_desc.first))) scene_started = true;
-    // A proxy attachment cannot represent MSAA or a feedback loop that reads the
-    // same image through the guest's native descriptor during this draw.
-    bool reduced = scene_started && upscaler->RasterScaling() && key.num_samples == 1 &&
-                   (!spatial || db_desc.first);
+    // A proxy attachment cannot represent a feedback loop that reads the same image through the
+    // guest's native descriptor during this draw. MSAA proxies are allowed for forward renderers
+    // with view-projection upscaling (MLB).
+    const bool allow_msaa = forward_scale && scene_targets->AllowMsaa();
+    bool reduced = scene_started && upscaler->RasterScaling() &&
+                   (key.num_samples == 1 || allow_msaa) &&
+                   (!forward_scale || db_desc.first);
     // BB_SCENE_DEBUG=<file>: once the file exists, why the passes of one frame keep the
     // native size (see NoteFrameStart).
     const bool debug_pass = scene_debug_frame && scene_started;
@@ -4688,6 +4712,9 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
     push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    if (reduced) {
+        frame_had_reduced_draw = true;
+    }
     if (BbStats::enabled) {
         BbStats::reduced_draws.fetch_add(reduced, std::memory_order_relaxed);
         BbStats::scene_draws.fetch_add(scene_started, std::memory_order_relaxed);
@@ -4755,7 +4782,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         attachment.is_clear = is_clear;
 
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
+            const auto target = scene_targets->Attachment(image_id, desc.view_info, is_clear);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }
@@ -4829,7 +4856,8 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
 
         if (reduced) {
-            const auto target = scene_targets->Attachment(image_id, desc.view_info);
+            const bool clear_all = is_depth_clear && (!has_stencil || is_stencil_clear);
+            const auto target = scene_targets->Attachment(image_id, desc.view_info, clear_all);
             attachment.image_view = target.view;
             attachment.image_layout = target.layout;
         }
@@ -4948,13 +4976,41 @@ void Rasterizer::Resolve() {
     ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
                                  Regs().color_buffers[0].Address(),
                                  Regs().color_buffers[1].Address()));
-    runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
-                         mrt1_desc.view_info.range);
+    bool proxy_resolved = false;
+    if (scene_targets->Reduced() && mrt0_desc.view_info.range.base.layer == 0 &&
+        mrt1_desc.view_info.range.base.layer == 0 && mrt0_image.backing->num_samples > 1) {
+        runtime.SetBackingSamples(&mrt1_image, 1, false);
+        proxy_resolved = scene_targets->ResolveProxy(mrt0_id, mrt1_id);
+    }
+    if (!proxy_resolved) {
+        runtime.ResolveImage(&mrt0_image, &mrt1_image, mrt0_desc.view_info.range,
+                             mrt1_desc.view_info.range);
+    }
     ScopeMarkerEnd();
     // bbport BB_MLB_TEMPORAL: MLB resolves its 4x MSAA scene color into the image its post and
     // final pass read: the temporal upscaler works on that one-sample image.
     if (upscaler->Enabled()) {
         upscaler->OnResolve(mrt0_image.info.guest_address, mrt1_id);
+    }
+    // If no temporal upscaler consumed mrt1's reduced proxy (e.g. FSR 1 Spatial), upscale it now
+    // before post-processing reads mrt1.
+    if (proxy_resolved && scene_targets->HasDirtyProxy(mrt1_image)) {
+        const bool spatial_scale = SceneResolution::SpatialScaling();
+        bool use_rcas = false;
+        float rcas_atten = 0.25f;
+        if (spatial_scale) {
+            static const float rcas = [] {
+                const char* env = std::getenv("BB_RENDER_SHARPNESS");
+                return env ? float(std::atof(env)) : 0.25f;
+            }();
+            use_rcas = rcas >= 0.0f;
+            rcas_atten = std::max(rcas, 0.0f);
+        } else {
+            const auto& settings = BbSettings::Get();
+            use_rcas = settings.sharpen.load();
+            rcas_atten = BbSettings::RcasAttenuation(settings.sharpness.load());
+        }
+        scene_targets->UpscaleColors(use_rcas, rcas_atten);
     }
 }
 
