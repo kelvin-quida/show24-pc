@@ -1744,6 +1744,102 @@ void TemporalUpscaler::OnDrawRecorded(u64 ps_hash, VideoCore::ImageId color) {
                                     image.info.size.height);
 }
 
+bool TemporalUpscaler::IsDisplayUiSampled(VideoCore::ImageId image_id) const noexcept {
+    if (!camera_motion.ViewProjectionMode() || !image_id) {
+        return false;
+    }
+    if (display_redirect && display_ui_color) {
+        return image_id == display_ui_color;
+    }
+    const VAddr known_ui = mlb_known_ui_addr.load(std::memory_order_relaxed);
+    return known_ui != 0 && texture_cache.GetImage(image_id).info.guest_address == known_ui;
+}
+
+bool TemporalUpscaler::WantsMlbHudless() const noexcept {
+    return camera_motion.ViewProjectionMode() && frame_generator && frame_generator->WantsHudless();
+}
+
+TemporalUpscaler::HudlessTarget TemporalUpscaler::BeginMlbHudless(vk::Format image_format,
+                                                                  vk::Format view_format, u32 w,
+                                                                  u32 h) {
+    if (!WantsMlbHudless()) {
+        return {};
+    }
+    scheduler.EndRendering();
+    const auto t = frame_generator->BeginHudlessTarget(image_format, view_format, w, h);
+    return {t.target_view, t.blank_ui_view};
+}
+
+void TemporalUpscaler::EndMlbHudless() {
+    if (!frame_generator) {
+        return;
+    }
+    scheduler.EndRendering();
+    frame_generator->EndHudlessTarget();
+}
+
+void TemporalUpscaler::CaptureMlbDisplayHudless(VideoCore::ImageId color) {
+    if (!WantsMlbHudless() || !color) {
+        return;
+    }
+    auto& image = texture_cache.GetImage(color);
+    if (display_redirect) {
+        vk::Image src{};
+        vk::Format fmt{};
+        u32 w = 0, h = 0;
+        {
+            std::scoped_lock lock{display_mutex};
+            if (const auto it = displays.find(image.info.guest_address);
+                it != displays.end() && it->second.valid) {
+                src = vk::Image(it->second.image);
+                fmt = it->second.format;
+                w = it->second.width;
+                h = it->second.height;
+            }
+        }
+        if (src) {
+            scheduler.EndRendering();
+            const auto cmdbuf = scheduler.CommandBuffer();
+            const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+            const vk::ImageMemoryBarrier2 to_src{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .image = src,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_src});
+            frame_generator->CaptureHudless(cmdbuf, src, fmt, w, h);
+            const vk::ImageMemoryBarrier2 to_general{
+                .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                .srcAccessMask = vk::AccessFlagBits2::eTransferRead,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                 vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = src,
+                .subresourceRange = range,
+            };
+            cmdbuf.pipelineBarrier2(
+                {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_general});
+            return;
+        }
+    }
+    scheduler.EndRendering();
+    runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
+                    vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+    runtime.FlushBarriers();
+    frame_generator->CaptureHudless(scheduler.CommandBuffer(), image.GetImage(),
+                                    image.info.pixel_format, image.info.size.width,
+                                    image.info.size.height);
+}
+
 vk::ImageView TemporalUpscaler::CachedView(const VideoCore::Image& image, vk::Format format,
                                            vk::ImageAspectFlags aspect) {
     const vk::Image handle = image.GetImage();

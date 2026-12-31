@@ -202,13 +202,17 @@ void Presenter::DestroyGenerated(Frame* frame) {
     frame->generated_count = 0;
 }
 
-void Presenter::EnsureGenerated(Frame* frame) {
-    if (frame->generated[0].image) {
+void Presenter::EnsureGenerated(Frame* frame, u32 count) {
+    count = std::min<u32>(count, u32(frame->generated.size()));
+    if (count == 0 || frame->generated[count - 1].image) {
         return;
     }
     const vk::Device device = instance.GetDevice();
-    for (u32 i = 0; i < frame->generated.size(); ++i) {
+    for (u32 i = 0; i < count; ++i) {
         auto& generated = frame->generated[i];
+        if (generated.image) {
+            continue;
+        }
         const VkImageCreateInfo image_info = static_cast<VkImageCreateInfo>(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
             .format = FrameGenerator::ColorFormat,
@@ -568,8 +572,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         reported_fast = true;
         std::printf("Frame generation: paused while the game runs above 165 FPS\n");
     }
-    if (frame_generator->Wanted() && !frame->is_hdr && !upscaled && !fast_game) {
-        EnsureGenerated(frame);
+    if (frame_generator->Wanted() && !frame->is_hdr && !fast_game) {
+        const u32 needed_outputs =
+            settings.frame_gen.load() == BbSettings::FrameGenDlss
+                ? u32(std::clamp(settings.frame_gen_multiplier.load() - 1, 1,
+                                 int(FrameGenerator::MaxGenerated)))
+                : 1u;
+        EnsureGenerated(frame, needed_outputs);
         // The picture before the UI, composed like the frame (equal outside the UI).
         vk::Image hudless{};
         vk::ImageView hudless_view{};
@@ -598,16 +607,21 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             hudless = hudless_frame.image;
             hudless_view = hudless_frame.image_view;
         }
-        if (frame->generated[0].image) {
-            std::array<FrameGenerator::Output, FrameGenerator::MaxGenerated> outputs{};
-            for (u32 i = 0; i < outputs.size(); ++i) {
-                outputs[i] = {frame->generated[i].image, frame->generated[i].view};
+        std::array<FrameGenerator::Output, FrameGenerator::MaxGenerated> outputs{};
+        u32 output_count = 0;
+        for (u32 i = 0; i < needed_outputs; ++i) {
+            if (!frame->generated[i].image) {
+                break;
             }
+            outputs[output_count++] = {frame->generated[i].image, frame->generated[i].view};
+        }
+        if (output_count > 0) {
             frame->generated_count = frame_generator->Generate(
                 cmdbuf, frame->image, frame->image_view,
                 vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst |
                     vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eSampled,
-                hudless, hudless_view, frame->width, frame->height, outputs);
+                hudless, hudless_view, frame->width, frame->height,
+                std::span<const FrameGenerator::Output>{outputs.data(), output_count});
         }
     }
     settings.frame_gen_active.store(frame->generated_count > 0, std::memory_order_relaxed);

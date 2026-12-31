@@ -75,6 +75,20 @@ public:
     /// picture into the display buffer before the UI (Uncharted). After it, frame generation
     /// copies that target: the frame without UI.
     void OnDrawRecorded(u64 ps_hash, VideoCore::ImageId color);
+    struct HudlessTarget {
+        vk::ImageView target_view{};
+        vk::ImageView blank_ui_view{};
+    };
+    /// True when `image` is the MLB 17 UI overlay texture sampled by the display pass.
+    [[nodiscard]] bool IsDisplayUiSampled(VideoCore::ImageId image) const noexcept;
+    /// True when MLB 17 frame generation wants a HUD-less picture for this frame.
+    [[nodiscard]] bool WantsMlbHudless() const noexcept;
+    /// Begins replaying an MLB 17 display composite draw into the HUD-less target.
+    HudlessTarget BeginMlbHudless(vk::Format image_format, vk::Format view_format, u32 w, u32 h);
+    /// Finishes recording into the HUD-less target and marks it captured.
+    void EndMlbHudless();
+    /// Copies the current MLB 17 display target (host redirected or guest) into the HUD-less image.
+    void CaptureMlbDisplayHudless(VideoCore::ImageId color);
     /// bbport: BB_FRAME_GEN_PS=<pixel shader hash>: the game's final pass into the display
     /// buffer (MLB The Show 24: scene, bloom and UI in one draw), for games without a velocity
     /// pass. Before it, frame generation takes the scene depth and zero motion vectors (FSR 3.1

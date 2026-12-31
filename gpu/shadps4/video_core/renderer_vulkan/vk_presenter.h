@@ -120,7 +120,7 @@ private:
 
     void RecreateFrame(Frame* frame, u32 width, u32 height);
     /// bbport: the images frame generation writes for `frame` (its size, made once).
-    void EnsureGenerated(Frame* frame);
+    void EnsureGenerated(Frame* frame, u32 count);
     void DestroyGenerated(Frame* frame);
     /// bbport: blits `image` (General layout) into a swapchain image with the overlay and
     /// presents it. `last`: the game frame itself, which also signals the frame's fence.

@@ -1844,6 +1844,17 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!bound) {
         return;
     }
+    const bool mlb_display_ui_draw =
+        upscaler->Enabled() && regs.color_buffers[0] &&
+        FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address()) &&
+        display_ui_image_index < image_infos.size() && upscaler->WantsMlbHudless();
+    const bool mlb_display_ui_blended =
+        mlb_display_ui_draw && regs.blend_control[0].enable &&
+        !regs.color_buffers[0].info.blend_bypass;
+    if (mlb_display_ui_blended && cb_descs[0].first) {
+        upscaler->CaptureMlbDisplayHudless(cb_descs[0].first);
+        begin_memo.valid = false;
+    }
     const u64 begin_t = rest_start ? __rdtsc() : 0;
     const auto state = BeginRendering(pipeline);
     const u64 inputs_t = rest_start ? __rdtsc() : 0;
@@ -2173,6 +2184,41 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (upscaler->Enabled() && cb_descs[0].first) {
         const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
         upscaler->OnDrawRecorded(ps ? ps->pgm_hash : 0, cb_descs[0].first);
+    }
+    if (mlb_display_ui_draw && !mlb_display_ui_blended && state.num_color_attachments == 1 &&
+        cb_descs[0].first) {
+        const auto& display_img = texture_cache.GetImage(cb_descs[0].first);
+        const auto hudless = upscaler->BeginMlbHudless(
+            display_img.info.pixel_format, cb_descs[0].second.view_info.format, state.width,
+            state.height);
+        if (hudless.target_view && hudless.blank_ui_view) {
+            const auto saved_ui = image_infos[display_ui_image_index];
+            image_infos[display_ui_image_index] = {
+                VK_NULL_HANDLE, hudless.blank_ui_view,
+                vk::ImageLayout::eShaderReadOnlyOptimal};
+            pipeline->BindResources(set_writes, push_data);
+            RenderState hudless_state = state;
+            hudless_state.color_attachments[0].image_view = hudless.target_view;
+            hudless_state.color_attachments[0].image_layout =
+                vk::ImageLayout::eColorAttachmentOptimal;
+            hudless_state.color_attachments[0].is_clear = false;
+            hudless_state.depth_stencil_attachment.depth_clear = false;
+            hudless_state.depth_stencil_attachment.stencil_clear = false;
+            UpdateDynamicState(pipeline, is_indexed);
+            scheduler.BeginRendering(hudless_state);
+            scheduler.Record([=](vk::CommandBuffer cmdbuf) {
+                cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
+                if (is_indexed) {
+                    cmdbuf.drawIndexed(num_indices, num_instances, 0, s32(first_vertex),
+                                       first_instance);
+                } else {
+                    cmdbuf.draw(num_indices, num_instances, first_vertex, first_instance);
+                }
+            });
+            upscaler->EndMlbHudless();
+            image_infos[display_ui_image_index] = saved_ui;
+            begin_memo.valid = false;
+        }
     }
     // bbport: the camera of the game's velocity pass (BB_VELOCITY_PS, Uncharted): its constant
     // buffer, as this draw reads it, for the upscaler's and frame generation's motion vectors.
@@ -3211,6 +3257,8 @@ bool Rasterizer::DrawsToDisplayForIcons() const {
 bool Rasterizer::HelperEligible(const Pipeline* pipeline) const {
     if (pipeline->IsCompute() || !bind_helper.Available() || FrameCapture::Active() ||
         DrawsToDisplayForIcons() ||
+        (Regs().color_buffers[0] &&
+         FrameCapture::IsDisplayBuffer(Regs().color_buffers[0].Address())) ||
         BbToggle::Disabled(BbToggle::TextureBindHelper) ||
         BbToggle::Disabled(BbToggle::TextureBindingMemo) ||
         BbToggle::Disabled(BbToggle::UpdateImageFastPath)) {
@@ -3306,6 +3354,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     set_writes.clear();
     buffer_infos.clear();
     image_infos.clear();
+    display_ui_image_index = std::numeric_limits<u32>::max();
     // bbport: G-buffer passes sample material textures for a scene rendered below the output
     // size; the temporal upscaler restores the detail of the output's mip level (FSR guide:
     // log2(render / output)). Shadows, post-processing and UI keep the guest's bias.
@@ -4338,8 +4387,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // BB_ICON_COLLECT=1: the HUD and prompt pictures, drawn straight into a display buffer.
     const bool collect_icons =
         !on_helper && stage.sw_stage != Shader::SwStage::Compute && DrawsToDisplayForIcons();
+    const bool is_display_draw =
+        stage.sw_stage != Shader::SwStage::Compute && Regs().color_buffers[0] &&
+        FrameCapture::IsDisplayBuffer(Regs().color_buffers[0].Address());
     PendingTextureSet pending_set{};
-    if (!on_helper && !collect_icons &&
+    if (!on_helper && !collect_icons && !is_display_draw &&
         BindTexturesFromSet(stage, prepared, first_image_idx, barrier, pending_set)) {
         // Descriptor writes: one per image (no mip arrays in a memoized set).
         for (u32 i = 0; i < stage.images.size(); ++i) {
@@ -4364,7 +4416,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // TextureSetMemo: what this call resolves, to remember when the set qualifies.
     std::array<TextureSetEntry, TextureSet::MaxImages> resolved{};
     std::array<std::pair<VAddr, VAddr>, TextureSet::MaxImages> resolved_ranges{};
-    bool set_ok = pending_set.slot != nullptr;
+    bool set_ok = pending_set.slot != nullptr && !is_display_draw;
     // SampleSceneProxies: bindings that may read a reduced scene proxy instead of the native
     // image (normalized sampling only; see Shader::ImageResource::needs_native).
     boost::container::small_vector<bool, 32> binding_proxy_ok;
@@ -4721,10 +4773,13 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             vk::ImageLayout layout = image.backing->state.layout;
             bool redirected_sampled = false;
             if (upscaler->Enabled()) {
-                const auto& regs = Regs();
-                if (regs.color_buffers[0] &&
-                    FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+                if (is_display_draw) {
                     upscaler->NoteDisplaySampled(image_id);
+                    if (stage.sw_stage == Shader::SwStage::Fragment &&
+                        display_ui_image_index == std::numeric_limits<u32>::max() &&
+                        upscaler->IsDisplayUiSampled(image_id)) {
+                        display_ui_image_index = u32(image_infos.size());
+                    }
                 }
                 // bbport: the display pass reads the upscaled frame (scaled presets / MLB).
                 redirected_sampled =

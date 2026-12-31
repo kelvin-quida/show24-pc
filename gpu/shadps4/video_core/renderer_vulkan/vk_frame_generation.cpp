@@ -281,15 +281,13 @@ void FrameGenerator::EndCapture(vk::CommandBuffer cmdbuf, std::array<float, 2> j
     capture_jitter = jitter;
 }
 
-void FrameGenerator::CaptureHudless(vk::CommandBuffer cmdbuf, vk::Image source, vk::Format format,
-                                    u32 w, u32 h) {
-    if (!Wanted() || !captured || hudless_captured || !w || !h) {
-        return; // only for a frame with the game's scene, and before its UI
-    }
+void FrameGenerator::EnsureHudlessImage(vk::Format format, u32 w, u32 h) {
     if (!hudless_image || hudless_format != format || hudless_width != w || hudless_height != h) {
         // The presenter of the previous frame may still read the old copy.
         scheduler.WaitSubmitted();
         hudless_views.clear();
+        hudless_rt_view.reset();
+        hudless_rt_format = vk::Format::eUndefined;
         hudless_image = VideoCore::UniqueImage(instance.GetDevice(), instance.GetAllocator());
         hudless_image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat,
@@ -300,13 +298,141 @@ void FrameGenerator::CaptureHudless(vk::CommandBuffer cmdbuf, vk::Image source, 
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
             .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+            .usage = vk::ImageUsageFlagBits::eColorAttachment |
+                     vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
             .initialLayout = vk::ImageLayout::eUndefined,
         });
         hudless_format = format;
         hudless_width = w;
         hudless_height = h;
     }
+}
+
+void FrameGenerator::EnsureBlankUi() {
+    if (blank_ui_view) {
+        return;
+    }
+    const auto device = instance.GetDevice();
+    blank_ui_image = VideoCore::UniqueImage(device, instance.GetAllocator());
+    blank_ui_image.Create(vk::ImageCreateInfo{
+        .imageType = vk::ImageType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .extent = {1, 1, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = vk::SampleCountFlagBits::e1,
+        .tiling = vk::ImageTiling::eOptimal,
+        .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+        .initialLayout = vk::ImageLayout::eUndefined,
+    });
+    blank_ui_view = Check(device.createImageViewUnique({
+        .image = vk::Image(blank_ui_image),
+        .viewType = vk::ImageViewType::e2D,
+        .format = vk::Format::eR8G8B8A8Unorm,
+        .components = {vk::ComponentSwizzle::eZero, vk::ComponentSwizzle::eZero,
+                       vk::ComponentSwizzle::eZero, vk::ComponentSwizzle::eZero},
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    }));
+    const vk::Image img = vk::Image(blank_ui_image);
+    scheduler.Record([img](vk::CommandBuffer cmd) {
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+        const vk::ImageMemoryBarrier2 to_clear{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eNone,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = img,
+            .subresourceRange = range,
+        };
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_clear});
+        cmd.clearColorImage(img, vk::ImageLayout::eTransferDstOptimal,
+                            vk::ClearColorValue{std::array{0.f, 0.f, 0.f, 0.f}}, range);
+        const vk::ImageMemoryBarrier2 to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = img,
+            .subresourceRange = range,
+        };
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+    });
+}
+
+FrameGenerator::HudlessTarget FrameGenerator::BeginHudlessTarget(vk::Format image_format,
+                                                                 vk::Format view_format, u32 w,
+                                                                 u32 h) {
+    if (!WantsHudless() || !w || !h) {
+        return {};
+    }
+    EnsureHudlessImage(image_format, w, h);
+    EnsureBlankUi();
+    if (!hudless_rt_view || hudless_rt_format != view_format) {
+        if (hudless_rt_view) {
+            scheduler.WaitSubmitted();
+        }
+        hudless_rt_view = Check(instance.GetDevice().createImageViewUnique({
+            .image = vk::Image(hudless_image),
+            .viewType = vk::ImageViewType::e2D,
+            .format = view_format,
+            .components = {vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity,
+                           vk::ComponentSwizzle::eIdentity, vk::ComponentSwizzle::eIdentity},
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        }));
+        hudless_rt_format = view_format;
+    }
+    const vk::Image img = vk::Image(hudless_image);
+    scheduler.Record([img](vk::CommandBuffer cmd) {
+        const vk::ImageMemoryBarrier2 to_target{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                             vk::AccessFlagBits2::eColorAttachmentRead,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .image = img,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_target});
+    });
+    return {*hudless_rt_view, *blank_ui_view};
+}
+
+void FrameGenerator::EndHudlessTarget() {
+    const vk::Image img = vk::Image(hudless_image);
+    scheduler.Record([img](vk::CommandBuffer cmd) {
+        const vk::ImageMemoryBarrier2 to_read{
+            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+            .image = img,
+            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+        };
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
+    });
+    hudless_captured = true;
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        std::printf("Frame generation: the picture before the UI (MLB composite), %ux%u %s\n",
+                    hudless_width, hudless_height, vk::to_string(hudless_format).c_str());
+    }
+}
+
+void FrameGenerator::CaptureHudless(vk::CommandBuffer cmdbuf, vk::Image source, vk::Format format,
+                                    u32 w, u32 h) {
+    if (!Wanted() || !captured || hudless_captured || !w || !h) {
+        return; // only for a frame with the game's scene, and before its UI
+    }
+    EnsureHudlessImage(format, w, h);
     const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to,
                              vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {

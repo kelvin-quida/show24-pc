@@ -37,6 +37,10 @@ public:
         vk::Image image;
         vk::ImageView view;
     };
+    struct HudlessTarget {
+        vk::ImageView target_view{};
+        vk::ImageView blank_ui_view{};
+    };
 
     FrameGenerator(const Instance& instance, Scheduler& scheduler);
     ~FrameGenerator();
@@ -54,6 +58,16 @@ public:
     /// The game's picture before its UI (`source`, TransferSrcOptimal layout): copied.
     void CaptureHudless(vk::CommandBuffer cmdbuf, vk::Image source, vk::Format format, u32 w,
                         u32 h);
+    /// True when frame generation wants a HUD-less copy for the current captured frame.
+    [[nodiscard]] bool WantsHudless() const noexcept {
+        return Wanted() && captured && !hudless_captured;
+    }
+    /// Prepares the HUD-less image as a color attachment and returns it with a 1x1 transparent
+    /// UI view for replaying a display composite pass without its UI texture.
+    HudlessTarget BeginHudlessTarget(vk::Format image_format, vk::Format view_format, u32 w,
+                                     u32 h);
+    /// Transitions the HUD-less image to ShaderReadOnlyOptimal and marks this frame captured.
+    void EndHudlessTarget();
     /// This frame's copy without UI, sampled (ShaderReadOnlyOptimal) through a view in `format`
     /// with alpha one, like the presenter reads the display buffer; null when there is none.
     vk::ImageView Hudless(vk::Format format, vk::Extent2D& size);
@@ -75,6 +89,8 @@ public:
 
 private:
     void EnsureInputs(u32 w, u32 h);
+    void EnsureHudlessImage(vk::Format format, u32 w, u32 h);
+    void EnsureBlankUi();
     void CreatePipeline();
     u32 GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color, vk::ImageUsageFlags color_usage,
                      u32 width, u32 height, const Output& output, float frame_ms);
@@ -112,6 +128,10 @@ private:
         vk::UniqueImageView view;
     };
     std::vector<HudlessView> hudless_views;
+    vk::UniqueImageView hudless_rt_view;
+    vk::Format hudless_rt_format{vk::Format::eUndefined};
+    VideoCore::UniqueImage blank_ui_image;
+    vk::UniqueImageView blank_ui_view;
     bool hudless_captured = false; ///< this frame's
 
     bool captured = false; ///< BeginCapture ran since the last Generate

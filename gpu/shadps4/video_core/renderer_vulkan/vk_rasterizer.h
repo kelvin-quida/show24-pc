@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -394,6 +395,7 @@ private:
     /// arrays of up to 1024 entries each.
     static constexpr u32 MaxBoundImages = 4096;
     boost::container::static_vector<vk::DescriptorImageInfo, MaxBoundImages> image_infos;
+    u32 display_ui_image_index{std::numeric_limits<u32>::max()};
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
     boost::container::static_vector<VideoCore::ImageId, MaxBoundImages> bound_images;
     struct BoundBuffer {
