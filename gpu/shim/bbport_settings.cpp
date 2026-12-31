@@ -62,6 +62,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps = i != 0;
     } else if (key == "fullscreen") {
         v.fullscreen = i != 0;
+    } else if (key == "neo_mode") {
+        v.neo_mode = i != 0;
     } else if (key == "fsr4_auto_exposure") {
         v.fsr4_auto_exposure = i != 0;
     } else if (key == "fsr4_invert_jitter") {
@@ -126,6 +128,8 @@ void Load() {
         {"BB_FRAME_GEN", "frame_gen"},              {"BB_FRAME_GEN_MULTIPLIER", "frame_gen_multiplier"},
         {"BB_SHOW_FPS", "show_fps"},
         {"BB_FULLSCREEN", "fullscreen"},
+        {"BB_NEO_MODE", "neo_mode"},
+        {"BB_OUTPUT_RES", "output_res"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
@@ -141,6 +145,7 @@ void Load() {
     v.startup_model_lod = v.model_lod;
     v.startup_output_res = v.output_res;
     v.startup_live_resolution = v.live_resolution;
+    v.startup_neo_mode = v.neo_mode;
 }
 
 void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
@@ -149,7 +154,8 @@ void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
     v.fsr411_supported = fsr4 && fsr411;
     const int requested = v.upscaler;
     if ((requested == UpscalerFsr4 && !v.fsr4_supported) ||
-        (requested == UpscalerFsr411 && !v.fsr411_supported)) {
+        (requested == UpscalerFsr411 && !v.fsr411_supported) ||
+        (requested == UpscalerFsr4Lite && !v.fsr4_supported)) {
         v.fsr4_problem = "GPU does not support the selected FSR 4 shaders; using FSR 3.1";
         std::printf("Upscaler: %s unsupported on this GPU; falling back to FSR 3.1 before the first frame\n",
                     UpscalerName(requested));
@@ -225,9 +231,9 @@ void Save() {
     for (int e = 0; e < EffectCount; ++e) {
         std::fprintf(file, "%s=%d\n", Effects[e].key, int(v.effects[e].load()));
     }
-    std::fprintf(file, "model_lod=%d\noutput_res=%dx%d\nfullscreen=%d\n", v.model_lod.load(),
+    std::fprintf(file, "model_lod=%d\noutput_res=%dx%d\nfullscreen=%d\nneo_mode=%d\n", v.model_lod.load(),
                  OutputWidths[v.output_res], OutputHeights[v.output_res],
-                 int(v.fullscreen.load()));
+                 int(v.fullscreen.load()), int(v.neo_mode.load()));
     std::fprintf(file, "frame_gen=%s\nframe_gen_multiplier=%d\n", FrameGenName(v.frame_gen),
                  v.frame_gen_multiplier.load());
     // Read by run.sh at start.
@@ -252,7 +258,7 @@ const char* PresetName(int preset) {
 }
 
 const char* UpscalerName(int upscaler) {
-    static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss", "xess", "fsr1"};
+    static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa", "dlss", "xess", "fsr1", "fsr4_lite"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
 }
 

@@ -226,21 +226,26 @@ void Menu() {
     }
     ImGui::Text("%.0f FPS  (%.1f ms)", frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f,
                 frame_ms_avg);
+    if (s.startup_neo_mode) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.45f, 0.80f, 1.0f, 1.0f), "[PS4 Pro]");
+    }
 
     ImGui::SeparatorText("Upscaler");
     static const char* upscalers[] = {"Off", "FSR 3.1", "FSR 4 (INT8)", "FSR 4.1.1 (INT8)",
                                      "TAA (native anti-aliasing)", "DLSS (NVIDIA RTX)",
-                                     "XeSS (Intel)", "FSR 1 (Spatial)"};
+                                     "XeSS (Intel)", "FSR 1 (Spatial)", "FSR 4.1.2 Lite (INT8)"};
     int upscaler = s.upscaler;
     if (ImGui::BeginCombo("Upscaler", upscalers[upscaler])) {
         for (int i = 0; i < BbSettings::UpscalerCount; ++i) {
-            const bool supported = i == BbSettings::UpscalerFsr4 ? s.fsr4_supported.load()
+            const bool supported = (i == BbSettings::UpscalerFsr4 || i == BbSettings::UpscalerFsr4Lite) ? s.fsr4_supported.load()
                 : i == BbSettings::UpscalerFsr411 ? s.fsr411_supported.load()
                 : i == BbSettings::UpscalerDlss   ? s.dlss_supported.load()
                 : i == BbSettings::UpscalerXess   ? s.xess_supported.load() : true;
             ImGui::BeginDisabled(!supported);
             if (ImGui::Selectable(upscalers[i], i == upscaler)) {
                 Store(s.upscaler, i, true);
+                BbSettings::Save();
             }
             ImGui::EndDisabled();
             if (!supported) {
@@ -268,6 +273,10 @@ void Menu() {
             Hint("FSR 4.1.1 in INT8 mode: the model from AMD's 4.1.1 DLL, reproduced in Vulkan "
                  "(output matches the DLL). One model for Native..Performance and a separate one "
                  "for Ultra Performance. Assets: tools/fsr4cap/build_assets.sh (needs the DLLs and Proton).");
+        } else if (s.upscaler == BbSettings::UpscalerFsr4Lite) {
+            Hint("FSR 4.1.2 Lite in INT8 mode: AMD's compact 12-pass (8 model passes) neural upscaler "
+                 "from FidelityFX SDK v2.4.0 native Vulkan shaders. Much lighter than full FSR 4 on "
+                 "RDNA 2/3 GPUs. Assets: scripts/fetch_fsr4_lite_assets.py.");
         } else {
             Hint("FSR 4 in INT8 mode (the v07 model from the AMD FidelityFX SDK sources). Higher quality "
                  "than FSR 3.1, but a heavier pass. Changing the preset rebuilds the model (a short "
@@ -289,9 +298,9 @@ void Menu() {
     std::snprintf(preset_label, sizeof(preset_label), "%s (x%.1f)", BbSettings::PresetName(preset),
                   BbSettings::PresetScale(preset));
     if (ImGui::BeginCombo("Preset", preset_label)) {
-        const int output = s.output_res;
-        const int base_w = is_mlb17 ? 1920 : BbSettings::OutputWidths[output];
-        const int base_h = is_mlb17 ? 1080 : BbSettings::OutputHeights[output];
+        const int output = std::clamp(s.output_res.load(), 0, BbSettings::OutputCount - 1);
+        const int base_w = BbSettings::OutputWidths[output];
+        const int base_h = BbSettings::OutputHeights[output];
         for (int i = 0; i < BbSettings::PresetCount; ++i) {
             char label[64];
             const float scale = BbSettings::PresetScale(i);
@@ -301,6 +310,7 @@ void Menu() {
                           int(std::lround(base_h / scale / 2) * 2));
             if (ImGui::Selectable(label, i == preset)) {
                 Store(s.preset, i, true);
+                BbSettings::Save();
             }
         }
         ImGui::EndCombo();
@@ -314,21 +324,34 @@ void Menu() {
                                                          : BbSettings::OutputWidths[s.output_res];
     const int shown_out_h = s.presented_height.load() > 0 ? s.presented_height.load()
                                                           : BbSettings::OutputHeights[s.output_res];
-    ImGui::Text("Active scene render: %d x %d  |  Output: %d x %d",
-                s.active_render_width.load(), s.active_render_height.load(),
-                shown_out_w, shown_out_h);
+    const int up_w = s.active_upscale_width.load();
+    const int up_h = s.active_upscale_height.load();
+    const bool t_ran = s.temporal_active_last_frame.load();
+    if (t_ran && up_w > 0 && up_h > 0) {
+        ImGui::Text("Active scene render: %d x %d -> %d x %d  |  Output: %d x %d",
+                    s.active_render_width.load(), s.active_render_height.load(),
+                    up_w, up_h, shown_out_w, shown_out_h);
+    } else {
+        ImGui::Text("Active scene render: %d x %d  |  Output: %d x %d",
+                    s.active_render_width.load(), s.active_render_height.load(),
+                    shown_out_w, shown_out_h);
+    }
     {
-        const bool t_ran = s.temporal_active_last_frame.load();
         const bool p_fsr = s.presenter_fsr_active.load();
         const bool s_scaled = s.scene_scaled_active.load();
+        const bool n_ui = s.native_ui_active.load();
+        const bool fsr1_active = p_fsr || (s_scaled && s.upscaler.load() == BbSettings::UpscalerFsr1);
         const char* status_text = t_ran ? "Active (Temporal)"
-                                : p_fsr ? "Active (FSR 1 Spatial)"
+                                : fsr1_active ? "Active (FSR 1 Spatial)"
                                 : s_scaled ? "Active (3D Scaled)"
                                 : "Waiting for 3D scene / pass-through";
-        ImVec4 status_col = (t_ran || p_fsr || s_scaled) ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
-                                                         : ImVec4(0.75f, 0.75f, 0.75f, 1.0f);
-        ImGui::TextColored(status_col, "Active now: %s%s", status_text,
-                           (t_ran && s_scaled) ? " [3D scaled]" : "");
+        ImVec4 status_col = (t_ran || fsr1_active || s_scaled) ? ImVec4(0.45f, 0.95f, 0.55f, 1.0f)
+                                                               : ImVec4(0.75f, 0.75f, 0.75f, 1.0f);
+        const char* tag = (t_ran && s_scaled && n_ui) ? " [3D scaled + Native UI]"
+                        : (t_ran && s_scaled)         ? " [3D scaled]"
+                        : n_ui                        ? " [Native UI]"
+                                                      : "";
+        ImGui::TextColored(status_col, "Active now: %s%s", status_text, tag);
     }
     if (BbSettings::FixedRenderSession()) {
         ImGui::Text("Preset at startup: %s", BbSettings::PresetName(s.startup_preset));
@@ -430,7 +453,7 @@ void Menu() {
         }
     }
 
-    ImGui::SeparatorText("Output resolution");
+    ImGui::SeparatorText("Resolution");
     static const char* outputs[] = {"1280 x 720", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
     int output = s.output_res;
     if (ImGui::BeginCombo("Output resolution", outputs[output])) {
@@ -438,6 +461,7 @@ void Menu() {
             if (ImGui::Selectable(outputs[i], i == output)) {
                 Store(s.output_res, i, true);
                 s.output_res_generation.fetch_add(1, std::memory_order_relaxed);
+                BbSettings::Save();
             }
         }
         ImGui::EndCombo();
@@ -450,6 +474,10 @@ void Menu() {
              "window when not maximized/fullscreen). Saved to bbport.ini.");
     }
     Checkbox("Fullscreen (Alt+Enter)", s.fullscreen);
+    Checkbox("PS4 Pro mode (native 1440p / 4K)", s.neo_mode);
+    Hint("Enables PS4 Pro (Neo) mode with 5 GiB direct memory so MLB 17 unlocks its built-in "
+         "1440p/4K Display Modes (native scene, post-processing and HUD). Applies after restarting "
+         "the game.");
     if (!is_mlb17) {
         static const char* live_modes[] = {"Auto (by GPU)", "Off (faster)", "On"};
         int live = s.live_resolution + 1;
@@ -470,6 +498,7 @@ void Menu() {
     // (scripts/patches.py, patches/Bloodborne.xml), which the Uncharted launch never applies.
     bool restart = s.object_motion != s.startup_object_motion ||
                    s.live_resolution != s.startup_live_resolution ||
+                   s.neo_mode.load() != s.startup_neo_mode ||
                    BbSettings::ResolutionNeedsRestart();
     if (restart) {
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
@@ -618,12 +647,15 @@ void FpsCounter() {
     if (s.temporal_active_last_frame.load()) {
         upscaler_tag = s.upscaler == BbSettings::UpscalerFsr3   ? "FSR 3.1"
                      : s.upscaler == BbSettings::UpscalerFsr4   ? "FSR 4"
+                     : s.upscaler == BbSettings::UpscalerFsr4Lite ? "FSR 4 Lite"
                      : s.upscaler == BbSettings::UpscalerFsr411 ? "FSR 4.1.1"
                      : s.upscaler == BbSettings::UpscalerTaa    ? "TAA"
                      : s.upscaler == BbSettings::UpscalerDlss   ? "DLSS"
                      : s.upscaler == BbSettings::UpscalerXess   ? "XeSS"
                                                                 : "";
-    } else if (s.presenter_fsr_active.load() || s.scene_scaled_active.load()) {
+    } else if (s.presenter_fsr_active.load() ||
+               (s.scene_scaled_active.load() &&
+                s.upscaler.load() == BbSettings::UpscalerFsr1)) {
         upscaler_tag = "FSR 1";
     }
     const char* fg_tag = s.frame_gen_active.load() ? " + FG" : "";

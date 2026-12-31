@@ -295,6 +295,7 @@ BBGPU_EXPORT void bbgpu_poll_pad_state(BbGpuPadState* out) {
         if (key_down(SDL_SCANCODE_TAB) || key_down(SDL_SCANCODE_P)) {
             out->buttons |= 0x00000008u; // Options
         }
+        if (key_down(SDL_SCANCODE_T)) out->buttons |= 0x00100000u; // Touchpad
         if (key_down(SDL_SCANCODE_UP))    out->buttons |= 0x00000010u; // D-Up
         if (key_down(SDL_SCANCODE_RIGHT)) out->buttons |= 0x00000020u; // D-Right
         if (key_down(SDL_SCANCODE_DOWN))  out->buttons |= 0x00000040u; // D-Down
@@ -340,7 +341,7 @@ BBGPU_EXPORT void bbgpu_poll_pad_state(BbGpuPadState* out) {
             if (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) out->buttons |= 0x00000800u;
             if (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_LEFT_STICK))     out->buttons |= 0x00000002u;
             if (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    out->buttons |= 0x00000004u;
-            if (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_TOUCHPAD))       out->buttons |= 0x00100000u;
+            if (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_TOUCHPAD) || SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_BACK)) out->buttons |= 0x00100000u;
             const uint8_t lx = axis_to_u8(SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX));
             const uint8_t ly = axis_to_u8(SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY));
             const uint8_t rx = axis_to_u8(SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX));

@@ -208,6 +208,7 @@ private:
         bool raster_scaling = false;
         u64 upscaler_state = 0;
         u64 generation = 0;
+        u64 scene_generation = 0;
         u32 depth_control = 0;
         bool depth_valid = false;
         bool stencil_valid = false;

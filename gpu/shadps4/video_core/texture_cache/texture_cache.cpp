@@ -648,6 +648,19 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
             cache_image.info.resources.levels == 1 && image_info.resources.layers == 1 &&
             cache_image.info.resources.layers == 1;
 
+        // PS4 Pro (Neo): VideoOut display buffers are created with alt_tile=false (e.g. 2560x1440
+        // aligned to 1472 rows = 0xe60000), while CB/T# bindings of the same surface use alt_tile=true
+        // (1536 rows = 0xf00000). Reuse the existing GPU image view when only alt_tile padding differs.
+        const bool alt_tile_padding_only =
+            image_info.alt_tile != cache_image.info.alt_tile &&
+            image_info.tile_mode == cache_image.info.tile_mode &&
+            image_info.size == cache_image.info.size &&
+            image_info.pitch == cache_image.info.pitch &&
+            image_info.num_samples == cache_image.info.num_samples &&
+            image_info.resources.levels == cache_image.info.resources.levels &&
+            image_info.resources.layers == cache_image.info.resources.layers &&
+            (True(cache_image.flags & ImageFlagBits::GpuModified) || !safe_to_delete);
+
         // bbport: a GPU-written image asked for again with more mips in another format of its
         // class. MLB The Show 24 draws its composed textures (player faces, the hair colour map
         // the strands take their colours from, uniforms) into an R8G8B8A8Srgb target with one
@@ -682,7 +695,8 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Size and resources are less than or equal, use image view.
         if (image_info.pixel_format != cache_image.info.pixel_format ||
-            image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only) {
+            image_info.guest_size <= cache_image.info.guest_size || pow2_padding_only ||
+            alt_tile_padding_only) {
             auto result_id = merged_image_id ? merged_image_id : cache_image_id;
             const auto& result_image = slot_images[result_id];
             const bool is_compatible =
@@ -698,7 +712,8 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
 
         // Size is greater but resources are not, because the tiling mode is different.
         // Likely the address is reused for a image with a different tiling mode.
-        if (image_info.tile_mode != cache_image.info.tile_mode) {
+        if (image_info.tile_mode != cache_image.info.tile_mode ||
+            image_info.alt_tile != cache_image.info.alt_tile) {
             if (safe_to_delete) {
                 FreeImage(cache_image_id);
             }

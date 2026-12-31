@@ -140,7 +140,10 @@ SceneResolution::Size SceneTargets::ProxySize(const VideoCore::Image& image, u32
     return {std::max(1u, size.width / div >> level), std::max(1u, size.height / div >> level)};
 }
 bool SceneTargets::SetSize(SceneResolution::Size next) {
-    if (next == size) return false;
+    const auto native = SceneResolution::Native();
+    if (next == size && last_native.width == native.width && last_native.height == native.height) {
+        return false;
+    }
     ResolveAll();
     scheduler.Finish();
     scheduler.PopPendingOperations();
@@ -149,10 +152,11 @@ bool SceneTargets::SetSize(SceneResolution::Size next) {
     ++generation;
     recent = {};
     size = next;
+    last_native = {native.width, native.height};
     if (!Reduced()) fsr.reset();
     std::printf("Scene resolution: raster %ux%u, half-resolution targets %ux%u, UI %ux%u (live)\n",
                 size.width, size.height, size.width / 2, size.height / 2,
-                SceneResolution::Native().width, SceneResolution::Native().height);
+                native.width, native.height);
     return true;
 }
 void SceneTargets::ResolveAll() {
@@ -162,7 +166,7 @@ void SceneTargets::ResolveAll() {
         }
     }
 }
-void SceneTargets::UpscaleColors(bool sharpen, float rcas_attenuation) {
+void SceneTargets::UpscaleColors(bool use_fsr1, bool sharpen, float rcas_attenuation) {
     if (!Reduced()) return;
     for (auto& [key, entry] : entries) {
         Entry& e = *entry;
@@ -177,6 +181,46 @@ void SceneTargets::UpscaleColors(bool sharpen, float rcas_attenuation) {
             continue;
         }
         const vk::Format format = e.image.image_ci.format;
+        const vk::Extent2D in{e.image.image_ci.extent.width, e.image.image_ci.extent.height};
+        const vk::Extent2D out{native.width, native.height};
+        const bool is_upscale = in.width < out.width || in.height < out.height;
+        if (!use_fsr1 || !is_upscale) {
+            // Supersampling (in > out) or Upscaler == Off: scale directly via hardware blit.
+            copying = true;
+            const Runtime::TransferMark mark{runtime,
+                                             is_upscale ? "scene proxy blit" : "scene proxy downsample",
+                                             *original};
+            const bool linear =
+                bool(Features(format) & vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
+            if (debug) {
+                std::printf("Scene blit: %s %ux%u -> %ux%u (%s)\n",
+                            vk::to_string(format).c_str(), in.width, in.height, out.width,
+                            out.height, linear ? "linear" : "nearest");
+            }
+            Transition(e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eTransferSrcOptimal,
+                       vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
+            runtime.Transit(original, vk::ImageLayout::eTransferDstOptimal,
+                            vk::PipelineStageFlagBits2::eTransfer,
+                            vk::AccessFlagBits2::eTransferWrite,
+                            VideoCore::SubresourceRange{.base = {0, 0}, .extent = {1, 1}});
+            runtime.FlushBarriers();
+            const vk::Image src = e.image;
+            const vk::Image dst = original->GetImage();
+            const vk::ImageBlit region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .srcOffsets = std::array{vk::Offset3D{}, vk::Offset3D{s32(in.width), s32(in.height), 1}},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                .dstOffsets = std::array{vk::Offset3D{}, vk::Offset3D{s32(out.width), s32(out.height), 1}},
+            };
+            const vk::Filter filter = linear ? vk::Filter::eLinear : vk::Filter::eNearest;
+            scheduler.Record([src, dst, region, filter](vk::CommandBuffer cmd) {
+                cmd.blitImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                              vk::ImageLayout::eTransferDstOptimal, region, filter);
+            });
+            e.state.NativeWrite();
+            copying = false;
+            continue;
+        }
         if (!EasuFormat(format) || !(e.image.image_ci.usage & vk::ImageUsageFlagBits::eSampled)) {
             continue; // resolved on demand (nearest blit) like before
         }
@@ -194,8 +238,7 @@ void SceneTargets::UpscaleColors(bool sharpen, float rcas_attenuation) {
         const Runtime::TransferMark mark{runtime, "scene proxy FSR 1", *original};
         if (debug) {
             std::printf("Scene FSR 1: %s %ux%u -> %ux%u\n", vk::to_string(format).c_str(),
-                        e.image.image_ci.extent.width, e.image.image_ci.extent.height, native.width,
-                        native.height);
+                        in.width, in.height, out.width, out.height);
         }
         Transition(e, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eShaderReadOnlyOptimal,
                    vk::PipelineStageFlagBits2::eComputeShader,
@@ -205,10 +248,8 @@ void SceneTargets::UpscaleColors(bool sharpen, float rcas_attenuation) {
                         VideoCore::SubresourceRange{.base = {0, 0}, .extent = {1, 1}});
         runtime.FlushBarriers();
         const vk::ImageView input = *e.easu_view;
-        const vk::Extent2D in{e.image.image_ci.extent.width, e.image.image_ci.extent.height};
         const vk::Image dst = original->GetImage();
         auto* pass = fsr.get();
-        const vk::Extent2D out{native.width, native.height};
         scheduler.Record([=](vk::CommandBuffer cmd) {
             HostPasses::FsrPass::Settings settings{};
             settings.enable = true;
@@ -737,6 +778,74 @@ bool SceneTargets::ResolveProxy(VideoCore::ImageId src_id, VideoCore::ImageId ds
     dst_entry.state.ProxyWrite();
     dst->flags |= VideoCore::ImageFlagBits::GpuModified;
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
+    return true;
+}
+bool SceneTargets::ResampleDepthTo(VideoCore::ImageId depth_id, VideoCore::Image& depth,
+                                   vk::Image dst, vk::Extent2D dst_size,
+                                   vk::SampleCountFlagBits dst_samples) {
+    if (!depth.backing || !depth.info.props.is_depth) {
+        return false;
+    }
+    const auto format = depth.backing->image.image_ci.format;
+    const auto features = Features(format);
+    const auto required = vk::FormatFeatureFlagBits::eSampledImage |
+                          vk::FormatFeatureFlagBits::eDepthStencilAttachment;
+    if ((features & required) != required) {
+        return false;
+    }
+    scheduler.EndRendering();
+    vk::Image src{};
+    vk::SampleCountFlagBits src_samples = vk::SampleCountFlagBits::e1;
+    if (Reduced() && EligibleScene(depth) && HasDirtyProxy(depth)) {
+        Entry& e = Get(depth_id, 0, false);
+        Transition(e, depth.aspect_mask, vk::ImageLayout::eShaderReadOnlyOptimal,
+                   vk::PipelineStageFlagBits2::eFragmentShader,
+                   vk::AccessFlagBits2::eShaderSampledRead);
+        src = vk::Image(e.image);
+        src_samples = e.image.image_ci.samples;
+    } else {
+        runtime.Transit(&depth, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::AccessFlagBits2::eShaderSampledRead);
+        runtime.FlushBarriers();
+        src = depth.GetImage();
+        src_samples = depth.backing->image.image_ci.samples;
+    }
+    if (src_samples != dst_samples) {
+        return false;
+    }
+    const auto aspect = depth.aspect_mask;
+    const vk::ImageMemoryBarrier2 pre{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+        .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+        .image = dst,
+        .subresourceRange = {aspect, 0, 1, 0, 1},
+    };
+    scheduler.Record([pre](vk::CommandBuffer cmd) {
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &pre});
+    });
+    Resample(src, dst, depth, dst_size, dst_samples);
+    const vk::ImageMemoryBarrier2 post{
+        .srcStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+        .srcAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+        .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+        .oldLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .image = dst,
+        .subresourceRange = {aspect, 0, 1, 0, 1},
+    };
+    scheduler.Record([post](vk::CommandBuffer cmd) {
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &post});
+    });
     return true;
 }
 bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 levels) const {

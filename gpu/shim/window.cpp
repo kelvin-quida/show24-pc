@@ -31,10 +31,18 @@ u32 MouseBit(u8 button) {
     }
 }
 
-#if !defined(_WIN32) && SDL_VERSION_ATLEAST(3, 4, 0)
-// The window icon from launcher/mlb.ico (on Windows the executable's icon resource gives
-// it). The .ico holds PNG images: the largest one is used, the desktop scales it.
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+// The window icon from MLB17_WINDOW_ICON (PNG) when provided, otherwise launcher/mlb.ico
+// on non-Windows (on Windows the executable's embedded icon resource acts as fallback).
 void SetWindowIcon(SDL_Window* window) {
+    if (const char* env_icon = std::getenv("MLB17_WINDOW_ICON"); env_icon && env_icon[0] != '\0') {
+        if (SDL_Surface* icon = SDL_LoadPNG(env_icon)) {
+            SDL_SetWindowIcon(window, icon);
+            SDL_DestroySurface(icon);
+            return;
+        }
+    }
+#if !defined(_WIN32)
     const char* base = SDL_GetBasePath(); // out/ in a source tree
     const std::string paths[] = {std::string(base ? base : "") + "../launcher/mlb.ico",
                                  "launcher/mlb.ico"};
@@ -65,6 +73,7 @@ void SetWindowIcon(SDL_Window* window) {
         SDL_free(const_cast<u8*>(data));
         return;
     }
+#endif
 }
 #else
 void SetWindowIcon(SDL_Window*) {}

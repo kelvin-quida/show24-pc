@@ -256,7 +256,9 @@ u64 PS4_SYSV_ABI sceKernelReadTsc() { return Common::FencedRDTSC(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() { return runtime_process_time_us(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() { return runtime_process_time_counter(); }
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() { return 1'000'000'000; }
-s32 PS4_SYSV_ABI sceKernelIsNeoMode() { return 0; } // base PS4
+s32 PS4_SYSV_ABI sceKernelIsNeoMode() {
+    return BbSettings::Get().startup_neo_mode ? 1 : 0;
+}
 s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver) {
     if (!ver) return ORBIS_KERNEL_ERROR_EINVAL;
     *ver = s32(g_sdk_version);
@@ -338,6 +340,24 @@ static void StartProfileWriter() {
 
 BBGPU_API int bbgpu_init(const BbGpuConfig* config) {
     BbSettings::Load();
+    const bool neo_mode = BbSettings::Get().startup_neo_mode;
+#ifdef _WIN32
+    _putenv_s("BB_NEO_MODE", neo_mode ? "1" : "0");
+    if (neo_mode) {
+        if (!std::getenv("BB_INTERNAL_WIDTH")) _putenv_s("BB_INTERNAL_WIDTH", "3840");
+        if (!std::getenv("BB_INTERNAL_HEIGHT")) _putenv_s("BB_INTERNAL_HEIGHT", "2160");
+    }
+#else
+    setenv("BB_NEO_MODE", neo_mode ? "1" : "0", 1);
+    if (neo_mode) {
+        if (!std::getenv("BB_INTERNAL_WIDTH")) setenv("BB_INTERNAL_WIDTH", "3840", 0);
+        if (!std::getenv("BB_INTERNAL_HEIGHT")) setenv("BB_INTERNAL_HEIGHT", "2160", 0);
+    }
+#endif
+    if (neo_mode) {
+        std::printf("PS4 Pro (Neo) mode: ON (VideoOut 3840x2160)\n");
+        std::fflush(stdout);
+    }
     // show23-gfx: the Show 23 graphics fixes follow the title id (before the device exists).
     Show23Gfx::Configure(config->serial);
 #ifdef BB_PGO_GENERATE

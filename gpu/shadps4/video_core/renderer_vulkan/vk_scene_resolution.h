@@ -46,6 +46,8 @@ public:
     Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool skip_fill = false);
     bool ResolveProxy(VideoCore::ImageId src_id, VideoCore::ImageId dst_id);
     [[nodiscard]] bool HasDirtyProxy(const VideoCore::Image& image, u32 level = 0) const;
+    bool ResampleDepthTo(VideoCore::ImageId depth_id, VideoCore::Image& depth, vk::Image dst,
+                         vk::Extent2D dst_size, vk::SampleCountFlagBits dst_samples);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
@@ -70,10 +72,11 @@ public:
         return !copying && tracked.contains(image_uid);
     }
     void ResolveAll();
-    /// BB_RENDER_SCALE: the proxies of 1920x1080 color targets written since their last resolve
-    /// are rebuilt into their native images with FSR 1 (EASU, then RCAS when `sharpen`); the
-    /// native images are current afterwards. Integer formats and depth keep the lazy resolve.
-    void UpscaleColors(bool sharpen, float rcas_attenuation);
+    /// BB_RENDER_SCALE / internal_res: proxies of 1920x1080 color targets written since their last
+    /// resolve are rebuilt into their native images with FSR 1 when `use_fsr1` is true and
+    /// `in < out` (EASU, then RCAS when `sharpen`), or via hardware blit otherwise. Integer
+    /// formats and depth keep the lazy resolve.
+    void UpscaleColors(bool use_fsr1, bool sharpen, float rcas_attenuation);
     bool debug = false; ///< BB_SCENE_DEBUG frame: print resolves and fills
 private:
     struct Entry {
@@ -118,6 +121,7 @@ private:
     Runtime& runtime;
     Lookup lookup;
     SceneResolution::Size size;
+    SceneResolution::Size last_native{};
     std::unordered_map<u64, std::unique_ptr<Entry>> entries; ///< by Key(uid, level)
     std::unordered_set<u64> tracked; ///< uids with proxies
     bool copying = false;

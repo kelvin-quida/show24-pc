@@ -399,10 +399,6 @@ bool TemporalUpscaler::OnFrameStart() {
     const int preset = camera_motion.VelocityMode() ? 0 : BbSettings::RenderPreset();
     if (applied_preset != preset || settings.upscaler == BbSettings::UpscalerOff) failed = false;
     const bool active = Active();
-    // Frame generation's scene depth alone (BB_FRAME_GEN_PS without MLB's camera) has no
-    // upscale to undo the jitter.
-    const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25) &&
-                           !(frame_gen_ps && !camera_motion.ViewProjectionMode());
     const int upscaler = settings.upscaler.load();
     const int output =
         camera_motion.VelocityMode() ? BbSettings::OutputDefault : settings.output_res.load();
@@ -414,8 +410,6 @@ bool TemporalUpscaler::OnFrameStart() {
         failed = false;
         fsr4_failed = false;
     }
-    const bool changed = output_changed || applied_preset != preset || active != last_active ||
-                         jitter_on != last_jitter || applied_upscaler != upscaler;
     if (applied_upscaler != upscaler) {
         // A failed provider keeps a fatal flag internally; a user retry gets a fresh context.
         scheduler.Finish();
@@ -423,30 +417,40 @@ bool TemporalUpscaler::OnFrameStart() {
         if (BbSettings::IsFsr4(upscaler)) BbSettings::Get().fsr4_problem = nullptr;
     }
     if (applied_upscaler != upscaler) fsr4_failed = false; // retry after a menu change
-    // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
+    // Dynamic scene resolution scaling (live preset / resolution switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
+    bool scene_changed = false;
     if (!scaled_session) {
-        // BB_RENDER_SCALE (spatial FSR 1, SceneTargets::UpscaleColors) wins over the presets.
+        // Priority: BB_RENDER_SCALE > ForPreset(preset, output_res) > output_res.
         const bool preset_active = active || upscaler == BbSettings::UpscalerFsr1;
-        const SceneResolution::Size preset_base = camera_motion.ViewProjectionMode()
-                                                      ? SceneResolution::Size{}
-                                                      : SceneResolution::Size{target_width,
-                                                                              target_height};
-        scene_targets.SetSize(SceneResolution::SpatialScaling()
-                                  ? SceneResolution::SpatialSize()
-                              : preset_active && preset
-                                  ? SceneResolution::ForPreset(preset, preset_base)
-                                  : SceneResolution::Size{});
+        const SceneResolution::Size output_size{target_width, target_height};
+        const SceneResolution::Size desired =
+            SceneResolution::SpatialScaling()
+                ? SceneResolution::SpatialSize()
+                : preset_active
+                      ? SceneResolution::ForPreset(preset, output_size)
+                      : output_size;
+        scene_changed = scene_targets.SetSize(desired);
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
-        // Native AA (the only mode of this game) runs at the game's size on the HDR scene color:
-        // make the FSR 3 context for it now, behind the menus, instead of at the first 3D scene.
+        const auto& native = SceneResolution::Native();
+        // Native AA runs at the game's size on the HDR scene color: make the FSR 3 context
+        // behind the menus instead of at the first 3D scene (never pass render > output).
         if (!precreate_started && enabled && !std::getenv("BB_NO_PRECREATE")) {
-            StartContextPrecreate(render_width, render_height, SceneResolution::Native().width,
-                                  SceneResolution::Native().height, true,
+            const auto [pre_ow, pre_oh] =
+                TemporalOutputSize(render_width, render_height, native.width, native.height);
+            StartContextPrecreate(render_width, render_height, pre_ow, pre_oh, true,
                                   upscaler == BbSettings::UpscalerFsr3);
         }
     }
+    const auto& native = SceneResolution::Native();
+    // Frame generation's scene depth alone (BB_FRAME_GEN_PS without MLB's camera) has no
+    // upscale to undo the jitter.
+    const bool jitter_on = active && settings.jitter && !BbToggle::Disabled(1u << 25) &&
+                           !(frame_gen_ps && !camera_motion.ViewProjectionMode());
+    const bool changed = output_changed || scene_changed || applied_preset != preset ||
+                         active != last_active || jitter_on != last_jitter ||
+                         applied_upscaler != upscaler;
     BbSettings::Get().active_render_width = Scaled() ? render_width : scene_targets.Size().width;
     BbSettings::Get().active_render_height = Scaled() ? render_height : scene_targets.Size().height;
     if (changed || !dispatched_last_frame) reset = true;
@@ -458,12 +462,32 @@ bool TemporalUpscaler::OnFrameStart() {
     last_jitter = jitter_on;
     BbSettings::Get().temporal_active_last_frame.store(dispatched_last_frame,
                                                        std::memory_order_relaxed);
+    if (!dispatched_last_frame) {
+        BbSettings::Get().active_upscale_width.store(0, std::memory_order_relaxed);
+        BbSettings::Get().active_upscale_height.store(0, std::memory_order_relaxed);
+    }
     dispatched_last_frame = false;
 
-    // The display pass of an upscaled frame reads the upscaled UI image.
-    display_redirect = ui_phase;
+    // The display pass of an upscaled frame reads the upscaled UI (and MLB HDR scene) images.
+    const bool mlb_redirect = mlb_ui_active && ui_image && ui_width > 0 && ui_height > 0;
+    display_redirect = ui_phase || mlb_redirect;
+    display_ui_color =
+        ui_phase ? ui_color : (mlb_redirect ? mlb_ui_color : VideoCore::ImageId{});
+    display_scene_color = (mlb_redirect && mlb_output_valid && output_image && scene_color)
+                              ? scene_color
+                              : VideoCore::ImageId{};
+    display_width = display_redirect ? ui_width : 0;
+    display_height = display_redirect ? ui_height : 0;
+    BbSettings::Get().native_ui_active.store(display_redirect, std::memory_order_relaxed);
     ui_phase = false;
     ui_read_barrier = false;
+    mlb_scene_read_barrier = false;
+    mlb_ui_active = false;
+    mlb_ui_write_barrier = false;
+    mlb_ui_depth_ready = false;
+    mlb_output_valid = false;
+    mlb_ui_color = {};
+    mlb_ui_depth = {};
     done_this_frame = false;
     frame_gen_captured = false;
     ldr_target = {};
@@ -478,8 +502,11 @@ bool TemporalUpscaler::OnFrameStart() {
     }
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
+    const auto [fsr_ow, fsr_oh] = TemporalOutputSize(scene_targets.Size().width,
+                                                     scene_targets.Size().height,
+                                                     native.width, native.height);
     const u32 phases = Scaled() ? Motion::JitterPhases(render_width, target_width)
-        : Motion::JitterPhases(scene_targets.Size().width, 1920);
+                                : Motion::JitterPhases(scene_targets.Size().width, fsr_ow);
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
     return changed;
@@ -541,6 +568,9 @@ void TemporalUpscaler::OnFinalPass() {
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
+    if (camera_motion.ViewProjectionMode()) {
+        ClearDisplayRedirect();
+    }
     if (cs_hash != trigger_hash || done_this_frame) {
         return;
     }
@@ -638,6 +668,7 @@ bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     const auto allocator = instance.GetAllocator();
     motion_view.reset();
     output_view.reset();
+    output_views.clear();
     motion_image = VideoCore::UniqueImage(device, allocator);
     motion_image.Create(vk::ImageCreateInfo{
         .imageType = vk::ImageType::e2D,
@@ -797,11 +828,12 @@ void TemporalUpscaler::CreatePipelines() {
         return pipeline;
     };
     {
-        // Merge: three storage images, then the motion and object motion images (debug).
+        // Merge: sampled upscaled output, two storage images, then motion and object motion (debug).
         std::array<vk::DescriptorSetLayoutBinding, 5> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
-                           .descriptorType = i < 3 ? vk::DescriptorType::eStorageImage
+                           .descriptorType = i == 0 ? vk::DescriptorType::eCombinedImageSampler
+                                           : i < 3 ? vk::DescriptorType::eStorageImage
                                                    : vk::DescriptorType::eSampledImage,
                            .descriptorCount = 1,
                            .stageFlags = vk::ShaderStageFlagBits::eCompute};
@@ -821,6 +853,15 @@ void TemporalUpscaler::CreatePipelines() {
             .pPushConstantRanges = &push,
         }));
     }
+    // Create merge_sampler before merge_pipeline so `if (merge_pipeline) return;` guarantees it exists.
+    merge_sampler = Check(device.createSamplerUnique({
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+    }));
     merge_pipeline = compute(UPSCALE_MERGE_COMP, *merge_pipeline_layout);
     {
         // Depth resolve (MSAA scene depth, MLB): the sampled depth, then the R32F storage image.
@@ -1072,9 +1113,9 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     // With a live preset the scene is in the reduced proxy: the mask and the FSR context
     // must use that size, or each frame would recreate the context (native <-> reduced).
     const bool reduced = ReducedScene(color);
-    const u32 ow = color.info.size.width, oh = color.info.size.height;
+    const u32 cw = color.info.size.width, ch = color.info.size.height;
     // Scaled presets: the scene fills the top-left of its aligned targets (see RunScaled).
-    const auto scene = Scaled() ? SceneSize(ow, oh) : std::array<u32, 2>{ow, oh};
+    const auto scene = Scaled() ? SceneSize(cw, ch) : std::array<u32, 2>{cw, ch};
     const u32 w = reduced ? scene_targets.Size().width : scene[0];
     const u32 h = reduced ? scene_targets.Size().height : scene[1];
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
@@ -1082,8 +1123,9 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
         color.backing->num_samples > 1) {
         return;
     }
-    if (!EnsureResources(w, h, Scaled() ? target_width : ow,
-                         Scaled() ? target_height : oh, !Scaled())) {
+    const auto [out_w, out_h] = Scaled() ? std::array<u32, 2>{target_width, target_height}
+                                         : TemporalOutputSize(w, h, cw, ch);
+    if (!EnsureResources(w, h, out_w, out_h, !Scaled())) {
         failed = true;
         return;
     }
@@ -1248,13 +1290,13 @@ void TemporalUpscaler::Run() {
     }
     auto& color = texture_cache.GetImage(scene_color);
     auto& depth = texture_cache.GetImage(camera_motion.Depth());
-    const u32 ow = color.info.size.width, oh = color.info.size.height;
+    const u32 cw = color.info.size.width, ch = color.info.size.height;
     const bool reduced = ReducedScene(color) && scene_targets.EligibleScene(depth);
-    const u32 w = reduced ? scene_targets.Size().width : ow;
-    const u32 h = reduced ? scene_targets.Size().height : oh;
+    const u32 w = reduced ? scene_targets.Size().width : cw;
+    const u32 h = reduced ? scene_targets.Size().height : ch;
     // A multisampled color has no storage view: MLB's is upscaled after its resolve.
     if (color.info.pixel_format != vk::Format::eR16G16B16A16Sfloat ||
-        depth.info.size.width != ow || depth.info.size.height != oh ||
+        depth.info.size.width != cw || depth.info.size.height != ch ||
         !(color.usage_flags & vk::ImageUsageFlagBits::eStorage) ||
         color.backing->num_samples > 1) {
         static bool reported = false;
@@ -1262,13 +1304,14 @@ void TemporalUpscaler::Run() {
             reported = true;
             std::printf("Upscaler: scene color skipped (%s %ux%u, storage %d, %u samples; depth "
                         "%ux%u)\n",
-                        vk::to_string(color.info.pixel_format).c_str(), ow, oh,
+                        vk::to_string(color.info.pixel_format).c_str(), cw, ch,
                         int(bool(color.usage_flags & vk::ImageUsageFlagBits::eStorage)),
                         color.backing->num_samples, depth.info.size.width,
                         depth.info.size.height);
         }
         return;
     }
+    const auto [ow, oh] = TemporalOutputSize(w, h, cw, ch);
     if (!EnsureResources(w, h, ow, oh, true)) {
         failed = true;
         return;
@@ -1470,6 +1513,8 @@ void TemporalUpscaler::Run() {
     if (dispatched) {
         reset = false;
         dispatched_last_frame = true;
+        BbSettings::Get().active_upscale_width.store(int(ow), std::memory_order_relaxed);
+        BbSettings::Get().active_upscale_height.store(int(oh), std::memory_order_relaxed);
         // BB_DUMP_TRIGGER (see DumpFrame): the inputs and the result, before the merge.
         if (const int dump = DumpFrame(); dump >= 0) {
             DumpImages(instance, scheduler, cmdbuf, dump,
@@ -1498,7 +1543,8 @@ void TemporalUpscaler::Run() {
         runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
         runtime.FlushBarriers();
-        const vk::DescriptorImageInfo out_info{.imageView = *output_view,
+        const vk::DescriptorImageInfo out_info{.sampler = *merge_sampler,
+                                               .imageView = *output_view,
                                                .imageLayout = vk::ImageLayout::eGeneral};
         const vk::DescriptorImageInfo scene_info{.imageView = color_view,
                                                  .imageLayout = vk::ImageLayout::eGeneral};
@@ -1514,7 +1560,7 @@ void TemporalUpscaler::Run() {
         const std::array<vk::WriteDescriptorSet, 5> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorType = vk::DescriptorType::eCombinedImageSampler,
              .pImageInfo = &out_info},
             {.dstBinding = 1,
              .descriptorCount = 1,
@@ -1546,7 +1592,8 @@ void TemporalUpscaler::Run() {
                                     writes);
         cmdbuf.pushConstants(*merge_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
                              sizeof(mode), &mode);
-        cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+        cmdbuf.dispatch((cw + 7) / 8, (ch + 7) / 8, 1);
+        mlb_output_valid = MlbOutputComposition() && mode == 0;
     }
 }
 
@@ -1745,10 +1792,63 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
     return {std::min(size[0], w), std::min(size[1], h)};
 }
 
+bool TemporalUpscaler::MlbOutputComposition() const {
+    if (!camera_motion.ViewProjectionMode() || scaled_session || !Active()) {
+        return false;
+    }
+    const auto native = SceneResolution::Native();
+    return target_width > native.width || target_height > native.height;
+}
+
+void TemporalUpscaler::ClearDisplayRedirect() noexcept {
+    display_redirect = false;
+    display_ui_color = {};
+    display_scene_color = {};
+}
+
+bool TemporalUpscaler::WillRedirectColor(VideoCore::ImageId color) const noexcept {
+    if (!color) {
+        return false;
+    }
+    if ((ui_phase && color == ui_color) || (mlb_ui_active && color == mlb_ui_color)) {
+        return true;
+    }
+    return display_redirect &&
+           FrameCapture::IsDisplayBuffer(texture_cache.GetImage(color).info.guest_address);
+}
+
+void TemporalUpscaler::NoteDisplaySampled(VideoCore::ImageId image_id) {
+    if (!camera_motion.ViewProjectionMode() || !image_id) {
+        return;
+    }
+    const auto& img = texture_cache.GetImage(image_id);
+    const auto native = SceneResolution::Native();
+    if (!FrameCapture::IsDisplayBuffer(img.info.guest_address) && img.info.num_samples == 1 &&
+        (img.info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+         img.info.pixel_format == vk::Format::eR8G8B8A8Unorm) &&
+        img.info.size.width == native.width && img.info.size.height == native.height) {
+        mlb_known_ui_addr.store(img.info.guest_address, std::memory_order_relaxed);
+    }
+}
+
+std::array<u32, 2> TemporalUpscaler::TemporalOutputSize(u32 w, u32 h, u32 cw, u32 ch) const {
+    if (BbSettings::Get().upscaler.load() == BbSettings::UpscalerTaa) {
+        return {w, h};
+    }
+    const u32 goal_w = MlbOutputComposition() ? target_width : cw;
+    const u32 goal_h = MlbOutputComposition() ? target_height : ch;
+    if (w > goal_w || h > goal_h) {
+        return {std::max(w, goal_w), std::max(h, goal_h)};
+    }
+    const u32 ow = std::min(goal_w, std::max(w, w * 3u));
+    const u32 oh = std::min(goal_h, std::max(h, h * 3u));
+    return {ow & ~1u, oh & ~1u};
+}
+
 float TemporalUpscaler::SceneMipBias() const {
     if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
     const float render = float(BbSettings::Get().active_render_width.load());
-    const float output = float(Scaled() ? target_width : 1920u);
+    const float output = float(Scaled() ? target_width : (out_width ? out_width : 1920u));
     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
 }
 
@@ -1774,6 +1874,136 @@ void TemporalUpscaler::OnColorTarget(VideoCore::ImageId color) {
 
 void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
                               VideoCore::ImageId depth, bool native_viewport) {
+    if (MlbOutputComposition() && color) {
+        const auto& image = texture_cache.GetImage(color);
+        const auto native = SceneResolution::Native();
+        const bool eligible_ui =
+            !FrameCapture::IsDisplayBuffer(image.info.guest_address) &&
+            image.info.num_samples == 1 && (!image.backing || image.backing->num_samples == 1) &&
+            (image.info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+             image.info.pixel_format == vk::Format::eR8G8B8A8Unorm) &&
+            image.info.size.width == native.width && image.info.size.height == native.height;
+        const bool clear_pass = (vs_hash == 0xb82dd83a && !depth);
+        const VAddr known_ui = mlb_known_ui_addr.load(std::memory_order_relaxed);
+        const bool matched = eligible_ui &&
+                             ((mlb_ui_active && color == mlb_ui_color) ||
+                              (known_ui != 0 && image.info.guest_address == known_ui) ||
+                              clear_pass);
+        if (matched) {
+            ClearDisplayRedirect();
+            vk::Format d_fmt = ui_depth_format != vk::Format::eUndefined
+                                   ? ui_depth_format
+                                   : vk::Format::eD32SfloatS8Uint;
+            vk::SampleCountFlagBits d_samples = ui_depth_samples;
+            if (depth) {
+                const auto& depth_img = texture_cache.GetImage(depth);
+                d_fmt = depth_img.info.pixel_format;
+                d_samples = depth_img.backing ? depth_img.backing->image.image_ci.samples
+                                              : vk::SampleCountFlagBits::e1;
+            }
+            if (!mlb_ui_active) {
+                EnsureUiResources(target_width, target_height, image.info.pixel_format, d_fmt,
+                                  d_samples, false);
+                mlb_ui_active = true;
+                mlb_ui_color = color;
+                mlb_known_ui_addr.store(image.info.guest_address, std::memory_order_relaxed);
+                mlb_ui_depth = {};
+                mlb_ui_depth_ready = false;
+                mlb_ui_write_barrier = false;
+                if (!clear_pass) {
+                    scheduler.EndRendering();
+                    const vk::ImageSubresourceRange color_range{vk::ImageAspectFlagBits::eColor, 0,
+                                                                1, 0, 1};
+                    const vk::ImageMemoryBarrier2 to_clear{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                         vk::AccessFlagBits2::eMemoryWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                        .oldLayout = vk::ImageLayout::eUndefined,
+                        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                        .image = vk::Image(ui_image),
+                        .subresourceRange = color_range,
+                    };
+                    const vk::ImageMemoryBarrier2 to_draw{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                         vk::AccessFlagBits2::eColorAttachmentWrite,
+                        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                        .newLayout = vk::ImageLayout::eGeneral,
+                        .image = vk::Image(ui_image),
+                        .subresourceRange = color_range,
+                    };
+                    const vk::Image img = vk::Image(ui_image);
+                    scheduler.Record([img, to_clear, to_draw, color_range](vk::CommandBuffer cmd) {
+                        cmd.pipelineBarrier2(
+                            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_clear});
+                        cmd.clearColorImage(img, vk::ImageLayout::eTransferDstOptimal,
+                                            vk::ClearColorValue{std::array{0.f, 0.f, 0.f, 0.f}},
+                                            color_range);
+                        cmd.pipelineBarrier2(
+                            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_draw});
+                    });
+                    mlb_ui_write_barrier = true;
+                }
+            }
+            if (depth && (!mlb_ui_depth_ready || depth != mlb_ui_depth)) {
+                auto& depth_img = texture_cache.GetImage(depth);
+                const auto d_samples_now = depth_img.backing
+                                               ? depth_img.backing->image.image_ci.samples
+                                               : vk::SampleCountFlagBits::e1;
+                EnsureUiResources(ui_width, ui_height, ui_format, depth_img.info.pixel_format,
+                                  d_samples_now, false);
+                if (!scene_targets.ResampleDepthTo(depth, depth_img, vk::Image(ui_depth_image),
+                                                   {ui_width, ui_height}, d_samples_now)) {
+                    scheduler.EndRendering();
+                    const auto aspect =
+                        vk::ImageAspectFlagBits::eDepth |
+                        (ui_depth_format == vk::Format::eD32SfloatS8Uint
+                             ? vk::ImageAspectFlagBits::eStencil
+                             : vk::ImageAspectFlags{});
+                    const vk::ImageSubresourceRange range{aspect, 0, 1, 0, 1};
+                    const vk::ImageMemoryBarrier2 to_clear{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                        .srcAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                                         vk::AccessFlagBits2::eMemoryWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                        .oldLayout = vk::ImageLayout::eUndefined,
+                        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                        .image = vk::Image(ui_depth_image),
+                        .subresourceRange = range,
+                    };
+                    const vk::ImageMemoryBarrier2 to_use{
+                        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+                        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+                        .dstStageMask = vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                        vk::PipelineStageFlagBits2::eLateFragmentTests,
+                        .dstAccessMask = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+                        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                        .newLayout = vk::ImageLayout::eGeneral,
+                        .image = vk::Image(ui_depth_image),
+                        .subresourceRange = range,
+                    };
+                    const vk::Image dimg = vk::Image(ui_depth_image);
+                    scheduler.Record([dimg, to_clear, to_use, range](vk::CommandBuffer cmd) {
+                        cmd.pipelineBarrier2(
+                            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_clear});
+                        cmd.clearDepthStencilImage(dimg, vk::ImageLayout::eTransferDstOptimal,
+                                                   {.depth = 1.0f, .stencil = 0}, range);
+                        cmd.pipelineBarrier2(
+                            {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_use});
+                    });
+                }
+                mlb_ui_depth = depth;
+                mlb_ui_depth_ready = true;
+            }
+        }
+        return;
+    }
     if (!Scaled() && vs_hash == ui_trigger_vs) done_this_frame = true;
     if (!Scaled() || !color) {
         return;
@@ -1814,10 +2044,14 @@ void TemporalUpscaler::OnDraw(u64 vs_hash, VideoCore::ImageId color,
     }
 }
 
-void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::Format depth) {
+void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::Format depth,
+                                         vk::SampleCountFlagBits depth_samples,
+                                         bool need_storage) {
     const bool resized = w != ui_width || h != ui_height;
-    const bool new_color = !ui_image || resized || color != ui_format;
-    const bool new_depth = !ui_depth_image || resized || depth != ui_depth_format;
+    const bool new_color = !ui_image || resized || color != ui_format ||
+                           need_storage != ui_need_storage;
+    const bool new_depth = !ui_depth_image || resized || depth != ui_depth_format ||
+                           depth_samples != ui_depth_samples;
     if (!new_color && !new_depth) {
         return;
     }
@@ -1831,19 +2065,27 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
         ui_view.reset();
         ui_storage_view.reset();
         ui_image = VideoCore::UniqueImage(device, allocator);
+        vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eSampled |
+                                    vk::ImageUsageFlagBits::eColorAttachment |
+                                    vk::ImageUsageFlagBits::eTransferDst |
+                                    vk::ImageUsageFlagBits::eTransferSrc;
+        if (need_storage) {
+            usage |= vk::ImageUsageFlagBits::eStorage;
+        }
         ui_image.Create(vk::ImageCreateInfo{
-            .flags = vk::ImageCreateFlagBits::eMutableFormat | vk::ImageCreateFlagBits::eExtendedUsage,
+            .flags = vk::ImageCreateFlagBits::eMutableFormat |
+                     (need_storage ? vk::ImageCreateFlagBits::eExtendedUsage
+                                   : vk::ImageCreateFlags{}),
             .imageType = vk::ImageType::e2D,
             .format = color,
             .extent = {w, h, 1},
             .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
             .tiling = vk::ImageTiling::eOptimal,
-            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-                     vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst |
-                     vk::ImageUsageFlagBits::eTransferSrc,
+            .usage = usage,
             .initialLayout = vk::ImageLayout::eUndefined,
         });
         ui_format = color;
+        ui_need_storage = need_storage;
     }
     if (new_depth) {
         ui_depth_view.reset();
@@ -1852,7 +2094,7 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
             .imageType = vk::ImageType::e2D,
             .format = depth,
             .extent = {w, h, 1},
-            .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1,
+            .mipLevels = 1, .arrayLayers = 1, .samples = depth_samples,
             .tiling = vk::ImageTiling::eOptimal,
             .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment |
                      vk::ImageUsageFlagBits::eTransferDst,
@@ -1866,6 +2108,7 @@ void TemporalUpscaler::EnsureUiResources(u32 w, u32 h, vk::Format color, vk::For
             .format = depth, .subresourceRange = {aspect, 0, 1, 0, 1},
         }));
         ui_depth_format = depth;
+        ui_depth_samples = depth_samples;
     }
     std::printf("UI: native composition %ux%u (scene %ux%u), independent of FSR history\n",
                 w, h, render_width, render_height);
@@ -2246,14 +2489,15 @@ void TemporalUpscaler::RunScaled() {
 }
 
 vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>& views,
-                                       vk::Format format, vk::ComponentMapping mapping) {
+                                       vk::Format format, vk::ComponentMapping mapping,
+                                       vk::ImageUsageFlags view_usage) {
     for (const auto& entry : views) {
         if (entry.format == format && entry.mapping == mapping) {
             return *entry.view;
         }
     }
     const vk::ImageViewUsageCreateInfo usage{
-        .usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment,
+        .usage = view_usage,
     };
     auto view = Check(instance.GetDevice().createImageViewUnique({
         .pNext = &usage,
@@ -2271,37 +2515,64 @@ vk::ImageView TemporalUpscaler::Mirror(vk::Image image, std::vector<MirrorView>&
 bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
                                      const VideoCore::ImageViewInfo& view_info, Target& target) {
     if (ui_phase && color == ui_color) {
+        ClearDisplayRedirect();
         target = {Mirror(vk::Image(ui_image), ui_views, view_info.format, {}),
                   vk::ImageLayout::eGeneral, ui_width, ui_height, true};
+        return true;
+    }
+    if (mlb_ui_active && color == mlb_ui_color) {
+        ClearDisplayRedirect();
+        if (!mlb_ui_write_barrier) {
+            mlb_ui_write_barrier = true;
+            scheduler.EndRendering();
+            const vk::ImageMemoryBarrier2 b{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eNone,
+                .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                 vk::AccessFlagBits2::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = vk::Image(ui_image),
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            scheduler.Record([b](vk::CommandBuffer cmd) {
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+            });
+        }
+        target = {Mirror(vk::Image(ui_image), ui_views, view_info.format, {}),
+                  vk::ImageLayout::eGeneral, ui_width, ui_height, false};
         return true;
     }
     const auto& image = texture_cache.GetImage(color);
     const VAddr address = image.info.guest_address;
     if (!FrameCapture::IsDisplayBuffer(address)) {
-        display_redirect = false;
+        ClearDisplayRedirect();
         return false;
     }
     std::scoped_lock lock{display_mutex};
     auto& display = displays[address];
-    if (!display_redirect) {
+    const u32 dw = display_width ? display_width : ui_width;
+    const u32 dh = display_height ? display_height : ui_height;
+    if (!display_redirect || dw == 0 || dh == 0) {
         display.valid = false; // not upscaled: the presenter shows the guest buffer
         return false;
     }
     if (!display.image || display.format != image.info.pixel_format ||
-        display.width != ui_width || display.height != ui_height) {
+        display.width != dw || display.height != dh) {
         const auto device = instance.GetDevice();
         scheduler.Finish();
         display.views.clear();
-        std::printf("Display: host buffer %ux%u (live)\n", ui_width, ui_height);
+        std::printf("Display: host buffer %ux%u (live)\n", dw, dh);
         display.format = image.info.pixel_format;
-        display.width = ui_width;
-        display.height = ui_height;
+        display.width = dw;
+        display.height = dh;
         display.image = VideoCore::UniqueImage(device, instance.GetAllocator());
         display.image.Create(vk::ImageCreateInfo{
             .flags = vk::ImageCreateFlagBits::eMutableFormat,
             .imageType = vk::ImageType::e2D,
             .format = display.format,
-            .extent = {ui_width, ui_height, 1},
+            .extent = {dw, dh, 1},
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk::SampleCountFlagBits::e1,
@@ -2328,44 +2599,75 @@ bool TemporalUpscaler::RedirectColor(VideoCore::ImageId color,
     });
     display.valid = true;
     target = {Mirror(vk::Image(display.image), display.views, view_info.format, {}),
-              vk::ImageLayout::eGeneral, ui_width, ui_height};
+              vk::ImageLayout::eGeneral, dw, dh};
     return true;
 }
 
 bool TemporalUpscaler::RedirectDepth(VideoCore::ImageId depth, Target& target) {
-    if (!ui_phase || depth != ui_depth) {
-        return false;
+    if (ui_phase && depth == ui_depth) {
+        target = {*ui_depth_view, vk::ImageLayout::eGeneral, ui_width, ui_height, true};
+        return true;
     }
-    target = {*ui_depth_view, vk::ImageLayout::eGeneral, ui_width, ui_height, true};
-    return true;
+    if (mlb_ui_active && mlb_ui_depth_ready && depth == mlb_ui_depth) {
+        target = {*ui_depth_view, vk::ImageLayout::eGeneral, ui_width, ui_height, false};
+        return true;
+    }
+    return false;
 }
 
 bool TemporalUpscaler::RedirectSampled(VideoCore::ImageId image,
                                        const VideoCore::ImageViewInfo& info, vk::ImageView& view,
                                        vk::ImageLayout& layout) {
-    if (!display_redirect || image != ui_color) {
+    if (!display_redirect) {
         return false;
     }
-    if (!ui_read_barrier) {
-        ui_read_barrier = true;
-        scheduler.EndRendering();
-        const vk::ImageMemoryBarrier2 b{
-            .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-            .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-            .oldLayout = vk::ImageLayout::eGeneral,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .image = vk::Image(ui_image),
-            .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-        };
-        scheduler.Record([b](vk::CommandBuffer cmd) {
-            cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
-        });
+    if (display_ui_color && image == display_ui_color) {
+        if (!ui_read_barrier) {
+            ui_read_barrier = true;
+            scheduler.EndRendering();
+            const vk::ImageMemoryBarrier2 b{
+                .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = vk::Image(ui_image),
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            scheduler.Record([b](vk::CommandBuffer cmd) {
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+            });
+        }
+        view = Mirror(vk::Image(ui_image), ui_views, info.format, info.mapping);
+        layout = vk::ImageLayout::eGeneral;
+        return true;
     }
-    view = Mirror(vk::Image(ui_image), ui_views, info.format, info.mapping);
-    layout = vk::ImageLayout::eGeneral;
-    return true;
+    if (display_scene_color && image == display_scene_color) {
+        if (!mlb_scene_read_barrier) {
+            mlb_scene_read_barrier = true;
+            scheduler.EndRendering();
+            const vk::ImageMemoryBarrier2 b{
+                .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderRead |
+                                 vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eGeneral,
+                .image = vk::Image(output_image),
+                .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            };
+            scheduler.Record([b](vk::CommandBuffer cmd) {
+                cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+            });
+        }
+        view = Mirror(vk::Image(output_image), output_views, vk::Format::eR16G16B16A16Sfloat,
+                      info.mapping, vk::ImageUsageFlagBits::eSampled);
+        layout = vk::ImageLayout::eGeneral;
+        return true;
+    }
+    return false;
 }
 
 bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {

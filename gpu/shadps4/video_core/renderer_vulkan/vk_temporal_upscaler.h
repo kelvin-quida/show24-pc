@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -98,8 +99,14 @@ public:
     /// bbport: the state RedirectColor/RedirectDepth/RasterScaling depend on, for memoizing a
     /// draw's render state (Rasterizer::BeginRendering).
     [[nodiscard]] u64 RedirectState() const noexcept {
-        return u64(ui_phase) | u64(display_redirect) << 1 | u64(done_this_frame) << 2 |
-               u64(ui_color.index) << 8 | u64(ui_depth.index) << 36;
+        u64 h = u64(ui_phase) | u64(display_redirect) << 1 | u64(done_this_frame) << 2 |
+                u64(mlb_ui_active) << 3 | u64(mlb_ui_depth_ready) << 4 |
+                u64(ui_color.index) << 8 | u64(ui_depth.index) << 36;
+        h ^= u64(mlb_ui_color.index) * 0x9e3779b97f4a7c15ull;
+        h ^= (u64(mlb_ui_depth.index) << 17) * 0xbf58476d1ce4e5b9ull;
+        h ^= (u64(display_ui_color.index) << 9) * 0x94d049bb133111ebull;
+        h ^= (u64(display_scene_color.index) << 23) * 0x517cc1b727220a95ull;
+        return h;
     }
 
 
@@ -137,8 +144,15 @@ public:
                          vk::ImageView& view, vk::ImageLayout& layout);
     /// Whether RedirectSampled would replace `image` (it may record a barrier then).
     [[nodiscard]] bool RedirectsSampled(VideoCore::ImageId image) const {
-        return display_redirect && image == ui_color;
+        return display_redirect &&
+               ((display_ui_color && image == display_ui_color) ||
+                (display_scene_color && image == display_scene_color));
     }
+    /// Whether RedirectColor will redirect `color` in the current draw (prevents SceneTargets
+    /// from creating a reduced proxy for an output-size UI or display target).
+    [[nodiscard]] bool WillRedirectColor(VideoCore::ImageId color) const noexcept;
+    /// Passively learns MLB's separate UI target address from the display composite pass.
+    void NoteDisplaySampled(VideoCore::ImageId image);
 
     /// Presenter: the output-size display buffer standing in for the guest one at `address`.
     struct Display {
@@ -169,8 +183,12 @@ private:
     void CaptureFrameGen();
     void RunScaled();
     void RunUiOnly(VideoCore::ImageId color, VideoCore::ImageId depth);
-    void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth);
+    void EnsureUiResources(u32 width, u32 height, vk::Format color, vk::Format depth,
+                           vk::SampleCountFlagBits depth_samples = vk::SampleCountFlagBits::e1,
+                           bool need_storage = true);
     void PrepareUiDepth(VideoCore::ImageId depth);
+    [[nodiscard]] bool MlbOutputComposition() const;
+    void ClearDisplayRedirect() noexcept;
     /// Render size below the scaled-preset output size (the resolution patch is on).
     [[nodiscard]] bool Scaled() const;
     /// A target of the patched render size: the game allocates it with aligned dimensions
@@ -219,6 +237,8 @@ private:
     /// Sharpness above 1 for FSR 3/4 (their RCAS stops at 1): one more RCAS pass over the target
     /// (output_image, or the 8-bit UI image with ldr) in General layout after the upscaler.
     void ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, bool ldr, u32 w, u32 h);
+    [[nodiscard]] std::array<u32, 2> TemporalOutputSize(u32 render_w, u32 render_h, u32 scene_w,
+                                                        u32 scene_h) const;
 
     const Instance& instance;
     Scheduler& scheduler;
@@ -262,6 +282,19 @@ private:
     bool ui_phase = false;         ///< from the upscale to the next display pass
     bool display_redirect = false; ///< the display pass of an upscaled frame
     bool ui_read_barrier = false;
+    bool mlb_ui_active = false;
+    bool mlb_ui_write_barrier = false;
+    bool mlb_ui_depth_ready = false;
+    bool mlb_output_valid = false;
+    bool mlb_scene_read_barrier = false;
+    VideoCore::ImageId mlb_ui_color{};
+    VideoCore::ImageId mlb_ui_depth{};
+    std::atomic<VAddr> mlb_known_ui_addr{0};
+    VideoCore::ImageId display_ui_color{};
+    VideoCore::ImageId display_scene_color{};
+    u32 display_width = 0, display_height = 0;
+    vk::SampleCountFlagBits ui_depth_samples = vk::SampleCountFlagBits::e1;
+    bool ui_need_storage = true;
     VideoCore::UniqueImage ui_image;
     VideoCore::UniqueImage ui_depth_image;
     vk::UniqueImageView ui_view;
@@ -279,8 +312,12 @@ private:
         vk::UniqueImageView view;
     };
     vk::ImageView Mirror(vk::Image image, std::vector<MirrorView>& views, vk::Format format,
-                         vk::ComponentMapping mapping);
+                         vk::ComponentMapping mapping,
+                         vk::ImageUsageFlags view_usage =
+                             vk::ImageUsageFlagBits::eSampled |
+                             vk::ImageUsageFlagBits::eColorAttachment);
     std::vector<MirrorView> ui_views;
+    std::vector<MirrorView> output_views;
     struct DisplayImage {
         VideoCore::UniqueImage image;
         std::vector<MirrorView> views;
@@ -324,6 +361,7 @@ private:
     vk::UniqueDescriptorSetLayout depth_resolve_desc_layout;
     vk::UniquePipelineLayout depth_resolve_pipeline_layout;
     vk::UniquePipeline depth_resolve_pipeline;
+    vk::UniqueSampler merge_sampler;
     vk::UniqueDescriptorSetLayout merge_desc_layout;
     vk::UniquePipelineLayout merge_pipeline_layout;
     vk::UniquePipeline merge_pipeline;

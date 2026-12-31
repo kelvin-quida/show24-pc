@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
@@ -13,18 +14,31 @@ namespace Vulkan::SceneResolution {
 struct NativeDims {
     uint32_t width, height;
 };
-inline const NativeDims& Native() {
-    static const NativeDims dims = [] {
-        unsigned w = 0, h = 0;
+inline std::array<std::atomic<uint32_t>, 2>& NativeStorage() {
+    static std::array<std::atomic<uint32_t>, 2> dims{1920u, 1080u};
+    static const bool init = [&] {
         const char* env = std::getenv("BB_MLB_RES");
+        unsigned w = 0, h = 0;
         if (env && std::sscanf(env, "%ux%u", &w, &h) == 2 && w >= 640 && h >= 360 && w <= 7680 &&
             h <= 4320) {
-            return NativeDims{(w + 4) & ~7u, (h + 4) & ~7u}; // as runtime_display.c rounds it
-
+            dims[0].store((w + 4) & ~7u, std::memory_order_relaxed);
+            dims[1].store((h + 4) & ~7u, std::memory_order_relaxed);
         }
-        return NativeDims{1920, 1080};
+        return true;
     }();
+    (void)init;
     return dims;
+}
+inline NativeDims Native() {
+    auto& d = NativeStorage();
+    return {d[0].load(std::memory_order_relaxed), d[1].load(std::memory_order_relaxed)};
+}
+inline bool SetNative(uint32_t w, uint32_t h) {
+    if (w < 640 || h < 360 || w > 7680 || h > 4320) return false;
+    auto& d = NativeStorage();
+    const uint32_t pw = d[0].exchange(w, std::memory_order_relaxed);
+    const uint32_t ph = d[1].exchange(h, std::memory_order_relaxed);
+    return pw != w || ph != h;
 }
 struct Size {
     uint32_t width = Native().width, height = Native().height;
@@ -46,27 +60,53 @@ inline Size ForScale(int percent, Size output = {}) {
 // renders at that size and FSR 1 (EASU + RCAS) rebuilds it before the game's final composite
 // (SceneTargets::UpscaleColors). For games without a temporal upscaler hook (MLB). Unset, 100 or
 // the native size: native.
-inline Size SpatialSize() {
-    static const Size size = [] {
+struct SpatialConfig {
+    enum class Kind { None, Fixed, Percent } kind = Kind::None;
+    uint32_t a = 0, b = 0;
+};
+inline const SpatialConfig& GetSpatialConfig() {
+    static const SpatialConfig cfg = [] {
         const char* env = std::getenv("BB_RENDER_SCALE");
-        if (!env) return Size{};
+        if (!env || !env[0]) return SpatialConfig{};
         unsigned w = 0, h = 0;
         if (std::sscanf(env, "%ux%u", &w, &h) == 2) {
-            if (w >= 480 && h >= 270 && w <= Native().width && h <= Native().height && w % 2 == 0 &&
-                h % 2 == 0) {
-                return Size{w, h};
+            if (w >= 480 && h >= 270 && w <= 3840 && h <= 2160 && w % 2 == 0 && h % 2 == 0) {
+                return SpatialConfig{SpatialConfig::Kind::Fixed, w, h};
             }
-            return Size{};
+            return SpatialConfig{};
         }
         const int percent = std::atoi(env);
-        return percent >= 25 && percent < 100 ? ForScale(percent) : Size{};
+        if (percent >= 25 && percent < 100) {
+            return SpatialConfig{SpatialConfig::Kind::Percent, uint32_t(percent), 0};
+        }
+        return SpatialConfig{};
     }();
-    return size;
+    return cfg;
 }
-inline bool SpatialScaling() { return SpatialSize() != Size{}; }
+inline Size SpatialSize() {
+    const auto& cfg = GetSpatialConfig();
+    if (cfg.kind == SpatialConfig::Kind::Fixed) return Size{cfg.a, cfg.b};
+    if (cfg.kind == SpatialConfig::Kind::Percent) return ForScale(int(cfg.a));
+    return Size{};
+}
+inline bool SpatialScaling() {
+    return GetSpatialConfig().kind != SpatialConfig::Kind::None && SpatialSize() != Size{};
+}
 constexpr uint32_t Pack(Size size) { return size.width | (size.height << 16); }
 constexpr Size Unpack(uint32_t packed) {
     return packed ? Size{packed & 65535u, packed >> 16} : Size{};
+}
+// SPIR-V FragCoord scaling multiplies by (1920 / dim_x, 1080 / dim_y). Express the active
+// scene/native ratio in that 1920x1080 coordinate basis so cached and newly compiled shaders
+// map reduced/supersampled FragCoord back to the current Native() dimensions accurately.
+inline uint32_t PackForFragCoord(Size size) {
+    const auto native = Native();
+    if (size.width == native.width && size.height == native.height) return 0;
+    const uint32_t ew =
+        std::max(1u, uint32_t(std::lround(1920.0 * double(size.width) / double(native.width))));
+    const uint32_t eh =
+        std::max(1u, uint32_t(std::lround(1080.0 * double(size.height) / double(native.height))));
+    return ew | (eh << 16);
 }
 // A proxy and the guest-size image hold the same logical surface. Native shader reads
 // need a resolve after proxy writes; native writes invalidate the cached proxy.

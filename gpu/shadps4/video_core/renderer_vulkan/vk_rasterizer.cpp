@@ -469,15 +469,28 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
             return std::pair<u32, u32>{w, h};
         }();
         const u32 game_w = game_size.first, game_h = game_size.second;
+        const u32 dw = depth.info.size.width, dh = depth.info.size.height;
         bool scene_pass = !cb_descs[0].first;
         if (cb_descs[0].first) {
             const auto& color = texture_cache.GetImage(cb_descs[0].first);
             scene_pass = color.info.pixel_format == vk::Format::eR16G16B16A16Sfloat &&
-                         color.info.size.width == game_w && color.info.size.height == game_h;
+                         (camera_motion->ViewProjectionMode()
+                              ? (color.info.size.width == dw && color.info.size.height == dh)
+                              : (color.info.size.width == game_w &&
+                                 color.info.size.height == game_h));
         }
-        if (scene_pass && depth.info.size.width == game_w && depth.info.size.height == game_h &&
+        const bool depth_size_ok =
+            camera_motion->ViewProjectionMode()
+                ? ((dw == 1920 && dh == 1080) || (dw == 2560 && dh == 1440) ||
+                   (dw == 3200 && dh == 1800) || (dw == 3840 && dh == 2160) ||
+                   (dw == game_w && dh == game_h))
+                : (dw == game_w && dh == game_h);
+        if (scene_pass && depth_size_ok &&
             (depth.info.pixel_format == vk::Format::eD32SfloatS8Uint ||
              depth.info.pixel_format == vk::Format::eD32Sfloat)) {
+            if (camera_motion->ViewProjectionMode() && SceneResolution::SetNative(dw, dh)) {
+                std::printf("Scene native resolution detected: %ux%u\n", dw, dh);
+            }
             camera_motion->OnGBufferPass(db_desc.first);
             // MLB: pipelines drawing with this depth get the object motion attachment
             // (PipelineCache, motion_possible).
@@ -1765,7 +1778,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
                 use_rcas = settings.sharpen.load();
                 rcas_atten = BbSettings::RcasAttenuation(settings.sharpness.load());
             }
-            scene_targets->UpscaleColors(use_rcas, rcas_atten);
+            const bool use_fsr1 =
+                spatial_scale || BbSettings::Get().upscaler.load() == BbSettings::UpscalerFsr1;
+            scene_targets->UpscaleColors(use_fsr1, use_rcas, rcas_atten);
         }
         BbSettings::Get().scene_scaled_active.store(frame_had_reduced_draw,
                                                     std::memory_order_relaxed);
@@ -1779,6 +1794,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
         camera_motion->OnDisplayPass(cb_descs[0].first);
         if (upscaler->OnFrameStart()) {
+            begin_memo.valid = false;
             object_motion->InvalidateHistory();
             camera_motion->InvalidateHistory();
         }
@@ -4703,9 +4719,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
             vk::ImageView view = *image_view.image_view;
             vk::ImageLayout layout = image.backing->state.layout;
+            bool redirected_sampled = false;
             if (upscaler->Enabled()) {
-                // bbport: the display pass reads the upscaled frame (scaled presets).
-                upscaler->RedirectSampled(image_id, image_view.info, view, layout);
+                const auto& regs = Regs();
+                if (regs.color_buffers[0] &&
+                    FrameCapture::IsDisplayBuffer(regs.color_buffers[0].Address())) {
+                    upscaler->NoteDisplaySampled(image_id);
+                }
+                // bbport: the display pass reads the upscaled frame (scaled presets / MLB).
+                redirected_sampled =
+                    upscaler->RedirectSampled(image_id, image_view.info, view, layout);
             }
             image_infos.emplace_back(VK_NULL_HANDLE, view, layout);
             if (set_ok && binding_index < resolved.size()) {
@@ -4719,7 +4742,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                     resolved_ranges[binding_index].second,
                     desc.view_info.range,
                     false};
-                set_ok = !is_storage && !binding.force_general && !binding.is_target;
+                set_ok = !is_storage && !binding.force_general && !binding.is_target &&
+                         !redirected_sampled;
             }
         }
     }
@@ -4859,6 +4883,7 @@ Rasterizer::BeginSignature Rasterizer::MakeBeginSignature(const GraphicsPipeline
     sig.raster_scaling = upscaler->RasterScaling();
     sig.upscaler_state = upscaler->RedirectState();
     sig.generation = texture_cache.RegistryGeneration();
+    sig.scene_generation = scene_targets->Generation();
     std::memcpy(&sig.depth_control, &regs.depth_control, sizeof(u32));
     sig.depth_valid = regs.depth_buffer.DepthValid();
     sig.stencil_valid = regs.depth_buffer.StencilValid();
@@ -5094,6 +5119,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     bool reduced = scene_started && upscaler->RasterScaling() &&
                    (key.num_samples == 1 || allow_msaa) &&
                    (!forward_scale || db_desc.first);
+    if (reduced && upscaler->Enabled() && cb_descs[0].first &&
+        upscaler->WillRedirectColor(cb_descs[0].first)) {
+        reduced = false;
+    }
     // BB_SCENE_DEBUG=<file>: once the file exists, why the passes of one frame keep the
     // native size (see NoteFrameStart).
     const bool debug_pass = scene_debug_frame && scene_started;
@@ -5148,7 +5177,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
         }
         std::printf("Scene pass: reduced %d %s\n", reduced, why.c_str());
     }
-    push_data.scene_size = reduced ? SceneResolution::Pack(scene_targets->Size()) : 0;
+    push_data.scene_size = reduced ? SceneResolution::PackForFragCoord(scene_targets->Size()) : 0;
     if (reduced) {
         frame_had_reduced_draw = true;
     }
@@ -5365,6 +5394,10 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             target_scale = UiComposition::Scale(guest_extent.first, guest_extent.second,
                                                 redirect.width, redirect.height,
                                                 native_coordinates);
+            if (camera_motion->ViewProjectionMode()) {
+                push_data.scene_size =
+                    SceneResolution::PackForFragCoord({redirect.width, redirect.height});
+            }
         }
     }
 
@@ -5447,7 +5480,9 @@ void Rasterizer::Resolve() {
             use_rcas = settings.sharpen.load();
             rcas_atten = BbSettings::RcasAttenuation(settings.sharpness.load());
         }
-        scene_targets->UpscaleColors(use_rcas, rcas_atten);
+        const bool use_fsr1 =
+            spatial_scale || BbSettings::Get().upscaler.load() == BbSettings::UpscalerFsr1;
+        scene_targets->UpscaleColors(use_fsr1, use_rcas, rcas_atten);
     }
 }
 

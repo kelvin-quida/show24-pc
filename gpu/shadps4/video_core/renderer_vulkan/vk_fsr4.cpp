@@ -5,13 +5,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "ffx_vk_fsr4_v07.h"
 #include "ffx_vk_fsr4_v07_assets.h"
+#include "usvk_fsr4.h"
 #include "bbport_settings.h"
 #include "video_core/renderer_vulkan/fsr411/fsr411.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -22,8 +28,44 @@ namespace Vulkan {
 namespace {
 
 std::string AssetDir() {
-    const char* dir = std::getenv("BB_FSR4_DIR");
-    return dir && dir[0] ? dir : "fsr4_shaders";
+    if (const char* dir = std::getenv("BB_FSR4_DIR"); dir && dir[0]) {
+        return dir;
+    }
+    static const std::string resolved = []() -> std::string {
+        std::error_code ec;
+        const auto is_valid = [&](const std::filesystem::path& p) {
+            return std::filesystem::is_directory(p, ec) &&
+                   std::filesystem::exists(p / "rcas.spv", ec);
+        };
+        if (is_valid("fsr4_shaders")) {
+            return "fsr4_shaders";
+        }
+#ifdef _WIN32
+        char buf[MAX_PATH] = {};
+        HMODULE hm = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&AssetDir), &hm) &&
+            GetModuleFileNameA(hm, buf, MAX_PATH) > 0) {
+            const std::filesystem::path dll_dir = std::filesystem::path(buf).parent_path();
+            for (const auto& cand : {dll_dir / "fsr4_shaders", dll_dir.parent_path() / "fsr4_shaders"}) {
+                if (is_valid(cand)) {
+                    return cand.generic_string();
+                }
+            }
+        }
+        if (GetModuleFileNameA(nullptr, buf, MAX_PATH) > 0) {
+            const std::filesystem::path exe_dir = std::filesystem::path(buf).parent_path();
+            for (const auto& cand : {exe_dir / "bbgpu" / "fsr4_shaders", exe_dir / "fsr4_shaders"}) {
+                if (is_valid(cand)) {
+                    return cand.generic_string();
+                }
+            }
+        }
+#endif
+        return "fsr4_shaders";
+    }();
+    return resolved;
 }
 
 bool ReadFile(const std::string& path, std::vector<u8>& data) {
@@ -34,6 +76,113 @@ bool ReadFile(const std::string& path, std::vector<u8>& data) {
     data.resize(size_t(file.tellg()));
     file.seekg(0);
     return bool(file.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size())));
+}
+
+std::string LiteAssetDir() {
+    if (const char* dir = std::getenv("BB_FSR4_LITE_DIR"); dir && dir[0]) {
+        return dir;
+    }
+    static const std::string resolved = []() -> std::string {
+        std::error_code ec;
+        const auto is_valid = [&](const std::filesystem::path& p) {
+            return std::filesystem::is_directory(p, ec) &&
+                   std::filesystem::exists(p / "rcas_412.spv", ec);
+        };
+        if (is_valid("fsr4_lite_shaders")) {
+            return "fsr4_lite_shaders";
+        }
+#ifdef _WIN32
+        char buf[MAX_PATH] = {};
+        HMODULE hm = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&LiteAssetDir), &hm) &&
+            GetModuleFileNameA(hm, buf, MAX_PATH) > 0) {
+            const std::filesystem::path dll_dir = std::filesystem::path(buf).parent_path();
+            for (const auto& cand : {dll_dir / "fsr4_lite_shaders", dll_dir.parent_path() / "fsr4_lite_shaders"}) {
+                if (is_valid(cand)) {
+                    return cand.generic_string();
+                }
+            }
+        }
+        if (GetModuleFileNameA(nullptr, buf, MAX_PATH) > 0) {
+            const std::filesystem::path exe_dir = std::filesystem::path(buf).parent_path();
+            for (const auto& cand : {exe_dir / "bbgpu" / "fsr4_lite_shaders", exe_dir / "fsr4_lite_shaders"}) {
+                if (is_valid(cand)) {
+                    return cand.generic_string();
+                }
+            }
+        }
+#endif
+        return "fsr4_lite_shaders";
+    }();
+    return resolved;
+}
+
+std::string LiteResolvePath(const std::string& base, const char* rel) {
+    std::string name = rel ? rel : "";
+    constexpr std::string_view prefix = "fsr4_shaders/";
+    if (name.starts_with(prefix)) {
+        name.erase(0, prefix.size());
+    }
+    return base + "/" + name;
+}
+
+bool LiteReadBinary(void* user, const char* rel, uint8_t** out_bytes, size_t* out_size) {
+    if (!user || !rel || !out_bytes || !out_size) {
+        return false;
+    }
+    *out_bytes = nullptr;
+    *out_size = 0;
+    const std::string path = LiteResolvePath(*static_cast<const std::string*>(user), rel);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) {
+        return false;
+    }
+    const std::streamsize sz = file.tellg();
+    if (sz <= 0) {
+        return false;
+    }
+    auto* buf = static_cast<uint8_t*>(std::malloc(size_t(sz)));
+    if (!buf) {
+        return false;
+    }
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(buf), sz)) {
+        std::free(buf);
+        return false;
+    }
+    *out_bytes = buf;
+    *out_size = size_t(sz);
+    return true;
+}
+
+void LiteFreeBinary(void*, uint8_t* bytes) {
+    std::free(bytes);
+}
+
+bool LiteFileExists(void* user, const char* rel) {
+    if (!user || !rel) {
+        return false;
+    }
+    std::error_code ec;
+    const std::string path = LiteResolvePath(*static_cast<const std::string*>(user), rel);
+    return std::filesystem::is_regular_file(path, ec);
+}
+
+UsVkQualityPreset LiteQualityPreset(int preset) {
+    switch (preset) {
+    case 0:
+        return USVK_QUALITY_NATIVE_AA;
+    case 1:
+        return USVK_QUALITY_QUALITY;
+    case 2:
+        return USVK_QUALITY_BALANCED;
+    case 3:
+        return USVK_QUALITY_PERFORMANCE;
+    default:
+        return USVK_QUALITY_ULTRA_PERFORMANCE;
+    }
 }
 
 FfxFsr4ModelPreset ModelPreset(int preset) {
@@ -71,6 +220,14 @@ struct Fsr4Upscaler::Impl {
     std::unique_ptr<Fsr411::Upscaler> fsr411;
     std::deque<u64> fsr411_ticks; ///< scheduler ticks of its recent frames (constant ring)
     std::string fsr411_described;
+    // bbport: FSR 4.1.2 Lite (upscaler=fsr4_lite): AMD's 12-pass INT8 model via usvk_fsr4.
+    UsVkFsr4Context* lite_ctx = nullptr;
+    int lite_preset = -1;
+    u32 lite_out_w = 0, lite_out_h = 0;
+    bool lite_sharpen = false;
+    bool lite_auto_exposure = true;
+    std::deque<std::pair<u64, u64>> lite_in_flight; ///< frame id, scheduler tick
+    std::string lite_dir;
 
     Impl(const Instance& instance_, Scheduler& scheduler_)
         : instance{instance_}, scheduler{scheduler_} {}
@@ -79,9 +236,36 @@ struct Fsr4Upscaler::Impl {
         Destroy();
     }
 
+    void DestroyLite(bool recording = false) {
+        if (!lite_ctx) {
+            return;
+        }
+        if (recording) {
+            scheduler.WaitSubmitted();
+        } else {
+            scheduler.Finish();
+        }
+        usvkFsr4Destroy(lite_ctx);
+        lite_ctx = nullptr;
+        lite_in_flight.clear();
+        lite_preset = -1;
+        lite_out_w = lite_out_h = 0;
+    }
+
+    void RetireLite() {
+        if (!lite_ctx) {
+            return;
+        }
+        while (!lite_in_flight.empty() && scheduler.IsFree(lite_in_flight.front().second)) {
+            usvkFsr4RetireFrame(lite_ctx, lite_in_flight.front().first);
+            lite_in_flight.pop_front();
+        }
+    }
+
     /// `recording`: called while a frame's command buffer is being recorded; it is left open
     /// (Finish() would submit it under the caller).
     void Destroy(bool recording = false) {
+        DestroyLite(recording);
         if (!backend_ok && !context_ok) {
             return;
         }
@@ -121,9 +305,13 @@ struct Fsr4Upscaler::Impl {
         std::array<std::vector<u8>, FFX_FSR4_VK_PASS_COUNT> code;
         std::vector<u8> initializer, weights;
         // bbport: tools/fsr4_optimize.sh puts fixed or faster passes into opt/ (post through
-        // shared memory, pass 11 without out-of-bounds writes); BB_FSR4_OPT=0 keeps the originals.
+        // shared memory, pass 11 without out-of-bounds writes); BB_FSR4_OPT=0/1 overrides.
+        // AMD's proprietary Vulkan driver (Windows AMDVLK/LLPC) spills 25-35 KB of scratch per
+        // thread on the spirv-cross/glslang opt/ shaders (~12x slower), so keep them off there
+        // unless explicitly forced with BB_FSR4_OPT=1.
         const char* opt_env = std::getenv("BB_FSR4_OPT");
-        const bool use_opt = !(opt_env && opt_env[0] == '0');
+        const bool default_opt = instance.GetDriverID() != vk::DriverId::eAmdProprietary;
+        const bool use_opt = (opt_env && opt_env[0]) ? (opt_env[0] != '0') : default_opt;
         u32 optimized = 0;
         const auto load = [&](const char* name, std::vector<u8>& data) {
             if (use_opt && ReadFile(dir + "opt/" + name, data)) {
@@ -152,6 +340,8 @@ struct Fsr4Upscaler::Impl {
         }
         if (optimized) {
             std::printf("Upscaler: FSR 4, %u passes from %sopt/\n", optimized, dir.c_str());
+        } else if (!default_opt && !(opt_env && opt_env[0])) {
+            std::printf("Upscaler: FSR 4, skipping opt/ passes on AMD proprietary driver (BB_FSR4_OPT=1 to force)\n");
         }
         static const std::array<std::string, FFX_FSR4_VK_PASS_COUNT> entries = [] {
             std::array<std::string, FFX_FSR4_VK_PASS_COUNT> names;
@@ -275,9 +465,118 @@ struct Fsr4Upscaler::Impl {
         return true;
     }
 
+    bool RecordLite(const Frame& f) {
+        if (fatal) {
+            return false;
+        }
+        if (!instance.IsFsr4Int8Supported()) {
+            Fail("FSR 4.1.2 Lite lacks INT8 dot product / compute derivative support", true);
+            return false;
+        }
+        const int preset = std::clamp(f.preset, 0, 4);
+        const bool want_sharpen = f.sharpen && f.sharpness > 0.0f;
+        const bool want_ae = f.auto_exposure;
+        if (!lite_ctx || preset != lite_preset || f.output.width != lite_out_w ||
+            f.output.height != lite_out_h || want_sharpen != lite_sharpen ||
+            want_ae != lite_auto_exposure) {
+            DestroyLite(true);
+            lite_dir = LiteAssetDir();
+            UsVkAssetLoader loader{};
+            loader.userData = &lite_dir;
+            loader.readBinary = &LiteReadBinary;
+            loader.freeBinary = &LiteFreeBinary;
+            loader.fileExists = &LiteFileExists;
+
+            UsVkFsr4CreateInfo ci{};
+            ci.physicalDevice = instance.GetPhysicalDevice();
+            ci.device = instance.GetDevice();
+            ci.variant = USVK_FSR4_VARIANT_412_LITE;
+            ci.quality = LiteQualityPreset(preset);
+            ci.maxRenderSize = {(f.output.width + 7u) & ~7u, (f.output.height + 7u) & ~7u};
+            ci.maxOutputSize = {(f.output.width + 7u) & ~7u, (f.output.height + 7u) & ~7u};
+            ci.hdrInput = true;
+            ci.depthInverted = false;
+            ci.depthInfinite = false;
+            ci.autoExposure = want_ae;
+            ci.enableSharpening = want_sharpen;
+            ci.assetLoader = &loader;
+
+            const UsVkResult cr = usvkFsr4Create(&ci, &lite_ctx);
+            if (cr != USVK_OK || !lite_ctx) {
+                lite_ctx = nullptr;
+                const bool perm = (cr == USVK_ERROR_MISSING_ASSETS ||
+                                   cr == USVK_ERROR_INCOMPATIBLE_DEVICE ||
+                                   cr == USVK_ERROR_UNSUPPORTED);
+                Fail("FSR 4.1.2 Lite create failed (" + std::to_string(int(cr)) + ": " +
+                         std::string(usvkResultToString(cr)) + ", dir=" + lite_dir + ")",
+                     perm);
+                return false;
+            }
+            lite_preset = preset;
+            lite_out_w = f.output.width;
+            lite_out_h = f.output.height;
+            lite_sharpen = want_sharpen;
+            lite_auto_exposure = want_ae;
+            std::printf("Upscaler: FSR 4.1.2 Lite INT8 %s model, output %ux%u (dir=%s)\n",
+                        usvkFsr4GetModelPresetName(LiteQualityPreset(preset)),
+                        f.output.width, f.output.height, lite_dir.c_str());
+        }
+        RetireLite();
+        while (lite_in_flight.size() >= 3) {
+            scheduler.Wait(lite_in_flight.front().second);
+            RetireLite();
+        }
+        const u64 frame_id = next_frame_id++;
+        const auto make_img = [](const Image& img, VkFormat vk_fmt, UsVkSurfaceFormat fmt) {
+            UsVkImage out{};
+            out.image = img.image;
+            out.view = img.view;
+            out.vkFormat = vk_fmt;
+            out.format = fmt;
+            out.extent = {img.width, img.height};
+            out.mipLevels = 1;
+            out.layout = USVK_IMAGE_LAYOUT_GENERAL;
+            return out;
+        };
+        UsVkFsr4DispatchDesc d{};
+        d.commandBuffer = f.cmdbuf;
+        d.color = make_img(f.color, VK_FORMAT_R16G16B16A16_SFLOAT, USVK_FORMAT_R16G16B16A16_FLOAT);
+        d.depth = make_img(f.depth, VK_FORMAT_R32_SFLOAT, USVK_FORMAT_R32_FLOAT);
+        d.motionVectors = make_img(f.motion, VK_FORMAT_R16G16_SFLOAT, USVK_FORMAT_R16G16_FLOAT);
+        d.output = make_img(f.output, VK_FORMAT_R16G16B16A16_SFLOAT, USVK_FORMAT_R16G16B16A16_FLOAT);
+        d.renderSize = {f.render_width, f.render_height};
+        d.outputSize = {f.output.width, f.output.height};
+        d.jitterOffset = {f.jitter[0], f.jitter[1]};
+        d.motionVectorScale = {1.0f, 1.0f};
+        d.cameraNear = f.near_plane;
+        d.cameraFar = f.far_plane;
+        d.cameraFovVerticalRadians = f.vertical_fov;
+        d.viewSpaceToMeters = 1.0f;
+        d.frameTimeMilliseconds = f.frame_ms;
+        d.preExposure = 1.0f;
+        d.sharpness = f.sharpness;
+        d.reset = f.reset;
+        d.frameIndex = frame_id;
+
+        const UsVkResult dr = usvkFsr4Dispatch(lite_ctx, &d);
+        if (dr != USVK_OK) {
+            Fail("FSR 4.1.2 Lite dispatch failed (" + std::to_string(int(dr)) + ": " +
+                     std::string(usvkResultToString(dr)) + ")",
+                 false);
+            lite_in_flight.emplace_back(frame_id, scheduler.CurrentTick());
+            return false;
+        }
+        lite_in_flight.emplace_back(frame_id, scheduler.CurrentTick());
+        problem.clear();
+        return true;
+    }
+
     bool Record(const Frame& f) {
         if (BbSettings::Get().upscaler == BbSettings::UpscalerFsr411) {
             return Record411(f);
+        }
+        if (BbSettings::Get().upscaler == BbSettings::UpscalerFsr4Lite) {
+            return RecordLite(f);
         }
         if (fatal) {
             return false;

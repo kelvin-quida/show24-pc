@@ -5,6 +5,7 @@ user/
 bbport.ini
 input.ini
 fsr4_shaders/
+fsr4_lite_shaders/
 pgo/
 *.png
 last_run.log

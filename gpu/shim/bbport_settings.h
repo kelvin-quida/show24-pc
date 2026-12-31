@@ -11,10 +11,10 @@ namespace BbSettings {
 
 enum Upscaler : int { UpscalerOff = 0, UpscalerFsr3 = 1, UpscalerFsr4 = 2, UpscalerFsr411 = 3,
                       UpscalerTaa = 4, UpscalerDlss = 5, UpscalerXess = 6, UpscalerFsr1 = 7,
-                      UpscalerCount };
-/// FSR 4 v07 or FSR 4.1.1: the same inputs, settings and placement in the frame.
+                      UpscalerFsr4Lite = 8, UpscalerCount };
+/// FSR 4 v07, FSR 4.1.1, or FSR 4.1.2 Lite: the same inputs, settings and placement in the frame.
 inline bool IsFsr4(int upscaler) {
-    return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411;
+    return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411 || upscaler == UpscalerFsr4Lite;
 }
 enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
 /// Frame generation (vk_frame_generation.h): frames generated between two of the game's.
@@ -74,16 +74,19 @@ struct Values {
     std::atomic<bool> fsr4_auto_exposure{true};
     std::atomic<bool> fsr4_invert_jitter{false};
     std::atomic<int> active_render_width{1920}, active_render_height{1080};
+    std::atomic<int> active_upscale_width{0}, active_upscale_height{0};
     /// Applied at start (patches.py); the menu shows when a restart is needed.
     std::atomic<bool> effects[EffectCount]{};
     std::atomic<int> model_lod{0}; ///< -2 highest .. 2 lowest, 0 the game's
     std::atomic<int> output_res{OutputDefault}; ///< index into OutputWidths
     std::atomic<bool> fullscreen{false};
+    std::atomic<bool> neo_mode{false};
     std::atomic<unsigned> output_res_generation{0}; ///< incremented on user menu change
     /// Live telemetry updated by renderer/presenter each frame for accurate overlay readout.
     std::atomic<bool> temporal_active_last_frame{false};
     std::atomic<bool> presenter_fsr_active{false};
     std::atomic<bool> scene_scaled_active{false};
+    std::atomic<bool> native_ui_active{false};
     std::atomic<bool> frame_gen_active{false};
     std::atomic<bool> frame_gen_paused_high_fps{false};
     std::atomic<int> presented_width{0}, presented_height{0};
@@ -114,6 +117,7 @@ struct Values {
     int startup_model_lod = 0;
     int startup_output_res = OutputDefault;
     int startup_live_resolution = 0;
+    bool startup_neo_mode = false;
 };
 
 Values& Get();
