@@ -164,11 +164,39 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
             }
         }
         if (result != VK_SUCCESS) {
+            char heap_buf[512];
+            heap_buf[0] = '\0';
+            if (allocator) {
+                const VkPhysicalDeviceMemoryProperties* mem_props = nullptr;
+                vmaGetMemoryProperties(allocator, &mem_props);
+                if (mem_props) {
+                    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+                    vmaGetHeapBudgets(allocator, budgets);
+                    size_t pos = 0;
+                    for (u32 h = 0; h < mem_props->memoryHeapCount && pos < sizeof(heap_buf); ++h) {
+                        const bool is_dev =
+                            (mem_props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) !=
+                            0;
+                        const int written = std::snprintf(
+                            heap_buf + pos, sizeof(heap_buf) - pos,
+                            "%sheap%u(%s)=%llu/%lluMiB(vma=%lluMiB)", h == 0 ? "" : " ", h,
+                            is_dev ? "Dev" : "Host",
+                            static_cast<unsigned long long>(budgets[h].usage >> 20),
+                            static_cast<unsigned long long>(budgets[h].budget >> 20),
+                            static_cast<unsigned long long>(budgets[h].statistics.blockBytes >> 20));
+                        if (written <= 0) {
+                            break;
+                        }
+                        const size_t step = static_cast<size_t>(written);
+                        pos = (step >= sizeof(heap_buf) - pos) ? sizeof(heap_buf) : pos + step;
+                    }
+                }
+            }
             std::fprintf(stderr,
                          "[VRAM OOM] image create failed: result=%s %ux%ux%u format=%s "
                          "samples=%u mips=%u layers=%u usage=%s "
                          "vram_buf=%lluMiB vram_img=%lluMiB vram_arena=%lluMiB "
-                         "failed=%llu recovered=%llu host_fb=%llu\n",
+                         "failed=%llu recovered=%llu host_fb=%llu %s\n",
                          vk::to_string(vk::Result{result}).c_str(), image_ci.extent.width,
                          image_ci.extent.height, image_ci.extent.depth,
                          vk::to_string(image_ci.format).c_str(),
@@ -179,7 +207,8 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
                          static_cast<unsigned long long>(Vulkan::Vram::arena_bytes.load() >> 20),
                          static_cast<unsigned long long>(Vulkan::Vram::failed_allocs.load()),
                          static_cast<unsigned long long>(Vulkan::Vram::recovered_allocs.load()),
-                         static_cast<unsigned long long>(Vulkan::Vram::host_fallbacks.load()));
+                         static_cast<unsigned long long>(Vulkan::Vram::host_fallbacks.load()),
+                         heap_buf);
             std::fflush(stderr);
         }
     }

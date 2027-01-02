@@ -5,6 +5,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/types.h"
@@ -39,9 +40,18 @@ public:
     StagingBufferPool(const StagingBufferPool&) = delete;
     StagingBufferPool& operator=(const StagingBufferPool&) = delete;
 
+    static constexpr u64 BlockSize() noexcept {
+        return 16_MB;
+    }
+
     /// Requests size bytes of memory of the given type.
     [[nodiscard]] StagingBufferRef Request(u64 size, VideoCore::MemoryType type, u64 alignment = 0,
                                            bool deferred = false);
+
+    /// Fallible variant of Request; returns std::nullopt on OOM for dedicated/large allocations.
+    [[nodiscard]] std::optional<StagingBufferRef> TryRequest(u64 size, VideoCore::MemoryType type,
+                                                             u64 alignment = 0,
+                                                             bool deferred = false);
 
     /// Releases a deferred allocation. It becomes reusable once the current tick completes.
     void FreeDeferred(const StagingBufferRef& ref);
@@ -71,10 +81,12 @@ private:
 
     StagingBufferRef RequestFromRing(Ring& ring, u64 size, u64 alignment,
                                      VideoCore::MemoryType type);
-    StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred);
+    std::optional<StagingBufferRef> RequestLarge(u64 size, VideoCore::MemoryType type,
+                                                 bool deferred, bool allow_fail);
 
     void TrimRing(Ring& ring, bool eager);
     void TrimLarge(std::vector<LargeBuffer>& cache, bool eager);
+    void ReclaimIdle(std::optional<VideoCore::MemoryType> preserve_ring = std::nullopt);
 
     void PublishStats() const;
 

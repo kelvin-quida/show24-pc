@@ -155,8 +155,49 @@ void UniqueBuffer::Destroy() {
     bda_addr = 0;
 }
 
+static void FormatVmaHeaps(VmaAllocator allocator, char* dst, size_t dst_size) {
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (!allocator) {
+        return;
+    }
+    const VkPhysicalDeviceMemoryProperties* mem_props = nullptr;
+    vmaGetMemoryProperties(allocator, &mem_props);
+    if (!mem_props) {
+        return;
+    }
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(allocator, budgets);
+    size_t pos = 0;
+    for (u32 h = 0; h < mem_props->memoryHeapCount && pos < dst_size; ++h) {
+        const bool is_dev =
+            (mem_props->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        const int written = std::snprintf(
+            dst + pos, dst_size - pos, "%sheap%u(%s)=%llu/%lluMiB(vma=%lluMiB)",
+            h == 0 ? "" : " ", h, is_dev ? "Dev" : "Host",
+            static_cast<unsigned long long>(budgets[h].usage >> 20),
+            static_cast<unsigned long long>(budgets[h].budget >> 20),
+            static_cast<unsigned long long>(budgets[h].statistics.blockBytes >> 20));
+        if (written <= 0) {
+            break;
+        }
+        const size_t step = static_cast<size_t>(written);
+        pos = (step >= dst_size - pos) ? dst_size : pos + step;
+    }
+}
+
 void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
                           VmaAllocationInfo* out_alloc_info) {
+    const vk::Result result =
+        TryCreate(buffer_ci, mem_type, out_alloc_info, /*log_on_failure=*/true);
+    ASSERT_MSG(result == vk::Result::eSuccess, "Failed allocating buffer with error {}",
+               vk::to_string(result));
+}
+
+vk::Result UniqueBuffer::TryCreate(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
+                                   VmaAllocationInfo* out_alloc_info, bool log_on_failure) {
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
     if (mem_type != MemoryType::Sparse) {
         const VmaAllocationCreateFlags bda_flag =
@@ -196,24 +237,31 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
             }
         }
         if (result != VK_SUCCESS) {
-            const auto tname = BufferTypeName(mem_type);
-            std::fprintf(stderr,
-                         "[VRAM OOM] buffer create failed: result=%s size=%llu type=%.*s bda=%d "
-                         "vram_buf=%lluMiB vram_img=%lluMiB vram_arena=%lluMiB "
-                         "failed=%llu host_fb=%llu\n",
-                         vk::to_string(vk::Result{result}).c_str(),
-                         static_cast<unsigned long long>(buffer_ci.size),
-                         static_cast<int>(tname.size()), tname.data(),
-                         with_bda ? 1 : 0,
-                         static_cast<unsigned long long>(Vulkan::Vram::buffer_bytes.load() >> 20),
-                         static_cast<unsigned long long>(Vulkan::Vram::image_bytes.load() >> 20),
-                         static_cast<unsigned long long>(Vulkan::Vram::arena_bytes.load() >> 20),
-                         static_cast<unsigned long long>(Vulkan::Vram::failed_allocs.load()),
-                         static_cast<unsigned long long>(Vulkan::Vram::host_fallbacks.load()));
-            std::fflush(stderr);
+            if (log_on_failure) {
+                const auto tname = BufferTypeName(mem_type);
+                char heap_buf[512];
+                FormatVmaHeaps(allocator, heap_buf, sizeof(heap_buf));
+                std::fprintf(stderr,
+                             "[VRAM OOM] buffer create failed: result=%s size=%llu type=%.*s bda=%d "
+                             "vram_buf=%lluMiB vram_img=%lluMiB vram_arena=%lluMiB "
+                             "failed=%llu host_fb=%llu %s\n",
+                             vk::to_string(vk::Result{result}).c_str(),
+                             static_cast<unsigned long long>(buffer_ci.size),
+                             static_cast<int>(tname.size()), tname.data(),
+                             with_bda ? 1 : 0,
+                             static_cast<unsigned long long>(Vulkan::Vram::buffer_bytes.load() >> 20),
+                             static_cast<unsigned long long>(Vulkan::Vram::image_bytes.load() >> 20),
+                             static_cast<unsigned long long>(Vulkan::Vram::arena_bytes.load() >> 20),
+                             static_cast<unsigned long long>(Vulkan::Vram::failed_allocs.load()),
+                             static_cast<unsigned long long>(Vulkan::Vram::host_fallbacks.load()),
+                             heap_buf);
+                std::fflush(stderr);
+            }
+            buffer = VK_NULL_HANDLE;
+            allocation = VK_NULL_HANDLE;
+            bda_addr = 0;
+            return vk::Result{result};
         }
-        ASSERT_MSG(result == VK_SUCCESS, "Failed allocating buffer with error {}",
-                   vk::to_string(vk::Result{result}));
         buffer = vk::Buffer{unsafe_buffer};
         VkMemoryPropertyFlags placed{};
         vmaGetAllocationMemoryProperties(allocator, allocation, &placed);
@@ -237,10 +285,11 @@ void UniqueBuffer::Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
         bda_addr = bda_result;
         RecordBda(bda_addr, buffer_ci.size);
     }
+    return vk::Result::eSuccess;
 }
 
 Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
-               MemoryType mem_type_, std::string_view debug_name)
+               MemoryType mem_type_, std::string_view debug_name, bool allow_fail)
     : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, mem_type{mem_type_},
       buffer{instance.GetDevice(), instance.GetAllocator()} {
 
@@ -258,7 +307,15 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         buffer_ci.pQueueFamilyIndices = families.data();
     }
     VmaAllocationInfo alloc_info{};
-    buffer.Create(buffer_ci, mem_type, &alloc_info);
+    if (allow_fail) {
+        if (buffer.TryCreate(buffer_ci, mem_type, &alloc_info, /*log_on_failure=*/false) !=
+            vk::Result::eSuccess) {
+            size_bytes = 0;
+            return;
+        }
+    } else {
+        buffer.Create(buffer_ci, mem_type, &alloc_info);
+    }
 
     const auto device = instance.GetDevice();
     if (buffer.bda_addr) {
@@ -305,9 +362,12 @@ constexpr u64 WATCHES_INITIAL_RESERVE = 0x100;
 constexpr u64 WATCHES_RESERVE_CHUNK = 0x100;
 
 StreamBuffer::StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler_,
-                           MemoryType mem_type, u64 size_bytes)
-    : Buffer{instance, 0, size_bytes, mem_type}, scheduler{scheduler_},
+                           MemoryType mem_type, u64 size_bytes, bool allow_fail)
+    : Buffer{instance, 0, size_bytes, mem_type, "", allow_fail}, scheduler{scheduler_},
       non_coherent_atom_size{instance.NonCoherentAtomSize()} {
+    if (!IsValid()) {
+        return;
+    }
     ReserveWatches(current_watches, WATCHES_INITIAL_RESERVE);
     ReserveWatches(previous_watches, WATCHES_INITIAL_RESERVE);
     Vulkan::SetObjectName(instance.GetDevice(), Handle(), "StreamBuffer({}):{:#x}",

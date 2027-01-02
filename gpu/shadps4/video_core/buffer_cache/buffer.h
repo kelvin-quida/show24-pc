@@ -72,6 +72,8 @@ struct UniqueBuffer {
 
     void Create(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
                 VmaAllocationInfo* out_alloc_info);
+    vk::Result TryCreate(vk::BufferCreateInfo& buffer_ci, MemoryType mem_type,
+                         VmaAllocationInfo* out_alloc_info, bool log_on_failure = true);
 
     void Destroy();
 
@@ -85,7 +87,7 @@ struct UniqueBuffer {
 
 struct Buffer {
     explicit Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
-                    MemoryType mem_type, std::string_view debug_name = "");
+                    MemoryType mem_type, std::string_view debug_name = "", bool allow_fail = false);
 
     Buffer& operator=(const Buffer&) = delete;
     Buffer(const Buffer&) = delete;
@@ -103,6 +105,10 @@ struct Buffer {
 
     [[nodiscard]] u64 Offset(VAddr other_cpu_addr) const noexcept {
         return other_cpu_addr - cpu_addr;
+    }
+
+    [[nodiscard]] bool IsValid() const noexcept {
+        return static_cast<bool>(buffer.buffer);
     }
 
     size_t SizeBytes() const {
@@ -134,7 +140,7 @@ struct Buffer {
 
 struct StreamBuffer : public Buffer {
     explicit StreamBuffer(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
-                          MemoryType mem_type, u64 size_bytes);
+                          MemoryType mem_type, u64 size_bytes, bool allow_fail = false);
 
     /// Reserves a region of memory from the stream buffer. Must be followed by Commit().
     std::pair<u8*, u64> Map(u64 size, u64 alignment = 0, bool allow_wait = true);

@@ -313,8 +313,65 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
         pc.download_image_count.fetch_add(1, std::memory_order_relaxed);
         pc.download_image_bytes.fetch_add(download_size, std::memory_order_relaxed);
     }
-    const auto download =
-        runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16, !sync);
+    const u64 row_bytes = u64(image.info.pitch) * (image.info.num_bits / 8);
+    const bool can_strip = sync && !image.info.IsTiled() && !image.info.props.is_block &&
+                           image.info.size.depth == 1 &&
+                           download_size > Vulkan::StagingBufferPool::BlockSize() &&
+                           row_bytes > 0 && row_bytes <= Vulkan::StagingBufferPool::BlockSize();
+    std::optional<Vulkan::StagingBufferRef> maybe_download;
+    if (can_strip) {
+        maybe_download =
+            runtime.GetStagingPool().TryRequest(download_size, MemoryType::HostCached, 16, false);
+        if (!maybe_download) {
+            const u32 max_rows =
+                static_cast<u32>(Vulkan::StagingBufferPool::BlockSize() / row_bytes);
+            const vk::ImageAspectFlags aspect = image.info.props.is_depth
+                                                    ? vk::ImageAspectFlagBits::eDepth
+                                                    : vk::ImageAspectFlagBits::eColor;
+            for (u32 layer = 0; layer < image.info.resources.layers; ++layer) {
+                const u64 layer_offset = u64(layer) * image.info.size.height * row_bytes;
+                for (u32 y = 0; y < image.info.size.height;) {
+                    const u32 rows = std::min(max_rows, image.info.size.height - y);
+                    const u64 chunk_bytes = u64(rows) * row_bytes;
+                    const auto chunk = runtime.GetStagingPool().Request(
+                        chunk_bytes, MemoryType::HostCached, 16, false);
+                    const vk::BufferImageCopy strip = {
+                        .bufferOffset = chunk.offset,
+                        .bufferRowLength = image.info.pitch,
+                        .bufferImageHeight = rows,
+                        .imageSubresource =
+                            {
+                                .aspectMask = aspect,
+                                .mipLevel = 0,
+                                .baseArrayLayer = layer,
+                                .layerCount = 1,
+                            },
+                        .imageOffset = {0, static_cast<s32>(y), 0},
+                        .imageExtent = {image.info.size.width, rows, 1},
+                    };
+                    runtime.DownloadImage(&image, chunk.buffer, std::span{&strip, 1});
+                    scheduler.Finish();
+                    chunk.Invalidate();
+                    Core::Memory::Instance()->TryWriteBacking(
+                        std::bit_cast<u8*>(image.info.guest_address + layer_offset +
+                                           u64(y) * row_bytes),
+                        chunk.mapped, chunk_bytes);
+                    y += rows;
+                }
+            }
+            std::fprintf(stderr,
+                         "TextureCache: OOM on %u MiB readback (%ux%u, %u layers); completed via "
+                         "<=16 MiB strips\n",
+                         download_size >> 20, image.info.size.width, image.info.size.height,
+                         image.info.resources.layers);
+            std::fflush(stderr);
+            return;
+        }
+    }
+    const Vulkan::StagingBufferRef download =
+        can_strip ? *maybe_download
+                  : runtime.GetStagingPool().Request(download_size, MemoryType::HostCached, 16,
+                                                     !sync);
     const vk::BufferImageCopy image_download = {
         .bufferOffset = download.offset,
         .bufferRowLength = image.info.pitch,

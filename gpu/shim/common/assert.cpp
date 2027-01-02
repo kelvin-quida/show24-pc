@@ -33,6 +33,12 @@ __declspec(dllimport) int __stdcall TerminateProcess(void* process, unsigned int
 #endif
 
 static thread_local bool g_assert_msg_logged = false;
+static thread_local char g_last_critical_msg[1024] = {};
+
+void bbgpu_record_critical_log(const char* file, int line, const char* func, const char* msg) {
+    std::snprintf(g_last_critical_msg, sizeof(g_last_critical_msg), "%s:%d %s: %s",
+                  file ? file : "?", line, func ? func : "?", msg ? msg : "(null)");
+}
 
 static void write_assert_log(const char* msg) {
     char path[1024];
@@ -53,8 +59,11 @@ static void write_assert_log(const char* msg) {
 void assert_fail_impl() {
     abandon_speculation();
     if (!g_assert_msg_logged) {
-        write_assert_log("assert_fail_impl() / UNREACHABLE() triggered without message");
+        write_assert_log(g_last_critical_msg[0] != '\0'
+                             ? g_last_critical_msg
+                             : "assert_fail_impl() / UNREACHABLE() triggered without message");
     }
+    g_last_critical_msg[0] = '\0';
     g_assert_msg_logged = false;
     std::fflush(stdout);
     std::fputs("STOP: GPU library assertion failed (see GPU log above)\n", stderr);

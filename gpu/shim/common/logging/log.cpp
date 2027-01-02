@@ -5,6 +5,9 @@
 #include <mutex>
 #include "common/logging/log.h"
 
+extern void bbgpu_record_critical_log(const char* file, int line, const char* func,
+                                      const char* msg);
+
 namespace Common::Log {
 static Level threshold() {
     static const Level level = [] {
@@ -23,8 +26,13 @@ void Write(std::string_view log_class, Level level, const char* file, int line, 
     static std::mutex mutex;
     static const char* names[] = {"Trace", "Debug", "Info", "Warning", "Error", "Critical"};
     const char* base = std::strrchr(file, '/');
+    const char* short_file = base ? base + 1 : file;
     std::scoped_lock lock{mutex};
     std::fprintf(stderr, "GPU [%.*s] <%s> %s:%d %s: %s\n", int(log_class.size()), log_class.data(),
-                 names[int(level)], base ? base + 1 : file, line, function, message.c_str());
+                 names[int(level)], short_file, line, function, message.c_str());
+    if (level == Level::critical) {
+        std::fflush(stderr);
+        bbgpu_record_critical_log(short_file, line, function, message.c_str());
+    }
 }
 } // namespace Common::Log
